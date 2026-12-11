@@ -18,19 +18,29 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     try {
-      await start($, e.cwd)
+      await start($, e.cwd, e.isInteractive)
       await $.command.register({
         name: 'map',
         description:
           'Session map: /map opens the pane; /map goal <text>, /map note <text>, /map drawio, /map machine, /map file',
         argumentHint: '[goal <text>|note <text>|drawio|machine|file]',
       })
-      void $.ui.open({ id: PANE_ID, title: 'Session map' }).catch(err => report($, err))
+      if (e.surface !== null) void $.ui.open({ id: PANE_ID, title: 'Session map' }).catch(err => report($, err))
       startTimers($)
     } catch (err) {
       report($, err)
     }
     return started
+  })
+
+  on('session.attach', async ($, e, next) => {
+    const r = await next(e)
+    try {
+      void $.ui.open({ id: PANE_ID, title: 'Session map' }).catch(err => report($, err))
+    } catch (err) {
+      report($, err)
+    }
+    return r
   })
 
   on('session.end', async ($, e, next) => {
@@ -45,7 +55,9 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     const r = await next(e)
     try {
-      if (!e.isMeta && !e.command && r.drop === undefined) await dispatch($, { type: 'prompt', text: e.text })
+      if (!e.isMeta && !e.command && r.drop === undefined) {
+        await dispatch($, { type: 'prompt', text: await $.session.redact(e.text) })
+      }
     } catch (err) {
       report($, err)
     }
@@ -75,7 +87,7 @@ export const register: Register = on => {
       await dispatch($, {
         type: 'tool',
         agentId: e.agentId,
-        summary: toolSummary(e.tool, e as unknown as Record<string, unknown>),
+        summary: await $.session.redact(toolSummary(e.tool, e as unknown as Record<string, unknown>)),
       })
     } catch (err) {
       report($, err)
@@ -129,7 +141,7 @@ export const register: Register = on => {
           id: r.agentId,
           parentId: e.parentAgentId,
           agentType: e.subagentType,
-          description: e.description,
+          description: await $.session.redact(e.description),
           at: await $.clock.now(),
         })
       }
@@ -141,22 +153,12 @@ export const register: Register = on => {
 
   on('agent.report', async ($, e, next) => {
     try {
-      await dispatch($, { type: 'agent.end', id: e.agentId, status: e.status, at: await $.clock.now() })
-    } catch (err) {
-      report($, err)
-    }
-    return next(e)
-  })
-
-  // Workflow agents raise no agent.report; for an agent already ended, the reducer only adds the transcript path.
-  on('classic.SubagentStop', async ($, e, next) => {
-    try {
       await dispatch($, {
         type: 'agent.end',
-        id: e.agent_id,
-        status: 'completed',
+        id: e.agentId,
+        status: e.status,
         at: await $.clock.now(),
-        transcriptPath: e.agent_transcript_path,
+        report: await $.session.redact(e.text),
       })
     } catch (err) {
       report($, err)

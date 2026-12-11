@@ -6,6 +6,7 @@ import type {
   AgentSpawnResult,
   CommandPresentation,
   CommandRunInput,
+  EngineInterface,
   On,
   Origin,
   PromptOrigin,
@@ -66,14 +67,19 @@ const spawnInput = (description: string, subagentType: string, toolUseId: string
   ...extra,
 })
 
+type AgentList = Awaited<ReturnType<EngineInterface['agent']['list']>>
+
 type Rig = {
   $: Engine
   appended: () => readonly SessionAppendInput[]
   files: Map<string, string>
   opened: unknown[]
+  failOpen: { on: boolean }
   registered: { name: string }[]
   say: { tool: () => ToolCallResult; spawn: () => AgentSpawnResult }
   clock: ReturnType<typeof mock.clock>
+  // What the engine's agent.list answers; the poll reconciles running agents against it.
+  listed: { agents: AgentList }
 }
 
 // Wires the engine beneath the plugin: clock, env, store, an in-memory fs, session id, agent list.
@@ -120,23 +126,29 @@ function rig(on: On, $: Engine): Rig {
   })
   on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
   on('session.id', () => ({ value: SID }))
+  // The engine's masking: identity, except that the word SECRET is hidden.
+  on('session.redact', (_, e) => ({ value: e.text.replaceAll('SECRET', '[redacted]') }))
   on('session.repo', () => ({ value: null }))
-  on('agent.list', () => ({ value: [] }))
+  const listed: { agents: AgentList } = { agents: [] }
+  on('agent.list', () => ({ value: listed.agents }))
   on('process.run', () => ({ value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
 
   const registered: { name: string }[] = []
   const opened: unknown[] = []
+  const failOpen = { on: false }
   on('command.register', (_, e) => {
     registered.push(e)
     return { value: { command: e.name } }
   })
   on('ui.open', (_, e) => {
     opened.push(e)
+    if (failOpen.on) throw new Error('no-surface')
     return { value: { isPlaced: true } }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.attach', (_, e) => ({ clientId: e.clientId }))
   on('prompt.submit', (_, e) => ({ text: e.text }))
   // The engine's answers for tool.call and agent.spawn, set by each test through `say`.
   const say = {
@@ -149,9 +161,8 @@ function rig(on: On, $: Engine): Rig {
   on('turn.complete', (_, e) => ({ text: e.answer }))
   // The engine's own answer to a report is its text, unchanged.
   on('agent.report', (_, e) => ({ text: e.text }))
-  on('classic.SubagentStop', () => ({}))
 
-  return { $, appended: () => session.appended(), files, opened, registered, say, clock }
+  return { $, appended: () => session.appended(), files, opened, failOpen, registered, say, clock, listed }
 }
 
 async function started($: Engine, on: On): Promise<Rig> {
@@ -168,10 +179,6 @@ type ToolCallArgsOf = Parameters<Engine['tool']['call']>[0]
 // the one place the test states a tool name the declared table lacks.
 const grepCall = (pattern: string, agentId: string): ToolCallArgsOf =>
   ({ tool: 'Grep', pattern, agentId }) as unknown as ToolCallArgsOf
-
-const stopInput = (agentId: string, transcript: string, agentType: string) => ({
-  stop_hook_active: false, agent_id: agentId, agent_transcript_path: transcript, agent_type: agentType,
-})
 
 async function mount($: Engine, surface: Surface): Promise<Pane> {
   return $.ui.mount({ ...PANE, surface })
@@ -207,6 +214,57 @@ test('session.start registers /map and opens the pane named after the session re
     expect(await words(ui)).toContain('Map work')
     await ui.unmount()
   }
+})
+
+test('session.start with surface terminal opens the pane once', async ($, on) => {
+  const r = rig(on, $)
+  await $.session.start({ cwd: '/home/t/proj', surface: 'terminal', isInteractive: true })
+
+  expect(r.opened).toHaveLength(1)
+  expect(r.opened[0]).toMatchObject({ id: 'session-map', title: 'Session map' })
+})
+
+test('session.start with surface null does not open the pane but still registers /map', async ($, on) => {
+  const r = rig(on, $)
+  const res = await $.session.start({ cwd: '/home/t/proj', surface: null, isInteractive: false })
+
+  expect(r.opened).toHaveLength(0)
+  expect(res).toMatchObject({ cwd: '/home/t/proj' })
+  expect(r.registered.filter(c => c.name === 'map')).toHaveLength(1)
+})
+
+test('session.attach opens the pane once per attach and passes the result through', async ($, on) => {
+  const r = rig(on, $)
+  await $.session.start({ cwd: '/home/t/proj', surface: null, isInteractive: false })
+  expect(r.opened).toHaveLength(0)
+
+  const first = await $.session.attach({ surface: 'desktop', clientId: 'c1' })
+  expect(first).toEqual({ clientId: 'c1' })
+  expect(r.opened).toHaveLength(1)
+  expect(r.opened[0]).toMatchObject({ id: 'session-map', title: 'Session map' })
+
+  const second = await $.session.attach({ surface: 'terminal', clientId: 'c2', viewport: { columns: 80, rows: 24 } })
+  expect(second).toEqual({ clientId: 'c2' })
+  expect(r.opened).toHaveLength(2)
+})
+
+test('a ui.open that rejects does not break session.start', async ($, on) => {
+  const r = rig(on, $)
+  r.failOpen.on = true
+  const res = await $.session.start({ cwd: '/home/t/proj', surface: 'terminal', isInteractive: true })
+
+  expect(res).toMatchObject({ cwd: '/home/t/proj' })
+  expect(r.opened).toHaveLength(1)
+  expect(r.registered.filter(c => c.name === 'map')).toHaveLength(1)
+})
+
+test('a ui.open that rejects does not break session.attach', async ($, on) => {
+  const r = rig(on, $)
+  r.failOpen.on = true
+  const res = await $.session.attach({ surface: 'desktop', clientId: 'c9' })
+
+  expect(res).toEqual({ clientId: 'c9' })
+  expect(r.opened).toHaveLength(1)
 })
 
 // ---------------------------------------------------------------- goal / busy
@@ -346,7 +404,7 @@ test('TodoWrite replaces the tasks with the todos', async ($, on) => {
 
 // ---------------------------------------------------------------- agents
 
-test('a spawn shows a running agent; a nested spawn sits under it; report and SubagentStop complete them', async ($, on) => {
+test('a spawn shows a running agent; a nested spawn sits under it; a report completes them', async ($, on) => {
   const r = await started($, on)
   r.say.spawn = () => ({ model: 'x', agentId: 'a1' })
 
@@ -373,7 +431,9 @@ test('a spawn shows a running agent; a nested spawn sits under it; report and Su
   await $.agent.report({
     agentId: 'a1', subagentType: 'Explore', status: 'completed', text: 'done', provider: BUILTIN,
   })
-  await $.classic.SubagentStop(stopInput('a2', '/home/t/t2.jsonl', 'Plan'))
+  await $.agent.report({
+    agentId: 'a2', subagentType: 'Plan', status: 'completed', text: 'done too', provider: BUILTIN,
+  })
 
   const after = await mount($, 'terminal')
   const t = await after.findAll({ type: 'Text', text: /Explore|Plan —/ })
@@ -381,19 +441,6 @@ test('a spawn shows a running agent; a nested spawn sits under it; report and Su
   for (const row of t) expect(row.text).not.toContain('▶')
   expect(t.map(x => x.text).join('\n')).toContain('✓')
   await after.unmount()
-})
-
-test('SubagentStop keeps the transcript path in the node details', async ($, on) => {
-  await started($, on)
-  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
-  await $.classic.SubagentStop(stopInput('a1', '/home/t/a1.jsonl', 'Explore'))
-
-  const ui = await mount($, 'desktop')
-  const btn = await ui.find({ type: 'Button', text: /Explore|find callers/ })
-  expect(btn?.props.label).toMatch(/^✓/)
-  await ui.press({ key: btn?.key ?? '' })
-  expect((await ui.find({ type: 'Markdown' }))?.props.text).toContain('/home/t/a1.jsonl')
-  await ui.unmount()
 })
 
 // ---------------------------------------------------------------- /map command
@@ -545,5 +592,104 @@ test('a blank Goal input changes nothing', async ($, on) => {
   await ui.input({ key: 'goal', text: '   ' })
 
   expect(r.appended()).toHaveLength(0)
+  await ui.unmount()
+})
+
+// ---------------------------------------------------------------- redaction and reports
+
+test('a prompt goal is redacted before it is shown', async ($, on) => {
+  await started($, on)
+  await $.prompt.submit(submit('deploy with token SECRET'))
+
+  for (const surface of SURFACES) {
+    const ui = await mount($, surface)
+    const all = await words(ui)
+    expect(all).toContain('deploy with token [redacted]')
+    expect(all).not.toContain('SECRET')
+    await ui.unmount()
+  }
+})
+
+test('a Bash command is redacted before it is shown as "now"', async ($, on) => {
+  await started($, on)
+  await $.tool.call({ tool: 'Bash', command: 'curl -H SECRET host' })
+
+  for (const surface of SURFACES) {
+    const ui = await mount($, surface)
+    const all = await words(ui)
+    expect(all).toContain('[redacted]')
+    expect(all).not.toContain('SECRET')
+    await ui.unmount()
+  }
+})
+
+test('an agent report text shows in that agent\'s details', async ($, on) => {
+  await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  await $.agent.report({
+    agentId: 'a1', subagentType: 'Explore', status: 'completed', text: 'Found 3 callers', provider: BUILTIN,
+  })
+
+  const ui = await mount($, 'desktop')
+  const btn = (await ui.findAll({ type: 'Button' })).find(b => String(b.props.label).includes('Explore'))
+  await ui.press({ key: keyOf(btn, 'the Explore node button') })
+  expect(String((await ui.find({ type: 'Markdown' }))?.props.text)).toContain('Found 3 callers')
+  await ui.unmount()
+})
+
+test('a report-less agent the engine lists as completed shows completed after the poll', async ($, on) => {
+  const r = await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  r.listed.agents = [{ id: 'a1', status: 'completed' }] as AgentList
+
+  await r.clock.advance(5000)
+
+  for (const surface of SURFACES) {
+    const ui = await mount($, surface)
+    const label = surface === 'terminal'
+      ? (await ui.find({ type: 'Text', text: /Explore/ }))?.text
+      : String((await ui.find({ type: 'Button', text: /Explore/ }))?.props.label)
+    expect(label).toContain('✓')
+    expect(label).not.toContain('▶')
+    await ui.unmount()
+  }
+})
+
+test('a report-less agent the engine lists as killed shows the stopped mark after the poll', async ($, on) => {
+  const r = await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  r.listed.agents = [{ id: 'a1', status: 'killed' }] as AgentList
+
+  await r.clock.advance(5000)
+
+  const ui = await mount($, 'desktop')
+  const label = String((await ui.find({ type: 'Button', text: /Explore/ }))?.props.label)
+  expect(label).toMatch(/^■/)
+  await ui.unmount()
+})
+
+test('a report-less agent the engine lists as failed shows failed after the poll', async ($, on) => {
+  const r = await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  r.listed.agents = [{ id: 'a1', status: 'failed' }] as AgentList
+
+  await r.clock.advance(5000)
+
+  const ui = await mount($, 'desktop')
+  const label = String((await ui.find({ type: 'Button', text: /Explore/ }))?.props.label)
+  expect(label).toMatch(/^✗/)
+  await ui.unmount()
+})
+
+test('an agent the engine does not list stays running after the poll', async ($, on) => {
+  const r = await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  r.listed.agents = []
+
+  await r.clock.advance(5000)
+
+  const ui = await mount($, 'desktop')
+  const label = String((await ui.find({ type: 'Button', text: /Explore/ }))?.props.label)
+  expect(label).toMatch(/^▶/)
   await ui.unmount()
 })

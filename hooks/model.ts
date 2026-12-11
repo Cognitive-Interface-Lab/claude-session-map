@@ -6,6 +6,7 @@ const TASK_CAP = 100
 const AGENT_CAP = 200
 const GOAL_MAX = 140
 const SUMMARY_MAX = 80
+const REPORT_MAX = 600
 
 export function emptyMap(): SessionMap {
   return {
@@ -29,6 +30,13 @@ export function goalFromPrompt(text: string): string {
   const line = text.split('\n').map(collapse).find((l) => l !== '')
   if (line === undefined) return ''
   return clip(line, GOAL_MAX)
+}
+
+// The trimmed report an agent ended with, cut to REPORT_MAX; undefined when there is none.
+function storedReport(report: string | undefined): string | undefined {
+  if (report === undefined) return undefined
+  const text = report.trim()
+  return text === '' ? undefined : clip(text, REPORT_MAX)
 }
 
 function field(input: Record<string, unknown>, key: string): string | undefined {
@@ -234,16 +242,24 @@ export function reduce(map: SessionMap, action: MapAction): SessionMap {
     case 'agent.end': {
       const current = map.agents.find((a) => a.id === action.id)
       if (current === undefined) return map
+      const report = storedReport(action.report)
       if (current.status === 'running') {
         const ended: MapAgent = { ...current, status: action.status, endedAt: action.at }
         if (action.transcriptPath !== undefined) ended.transcriptPath = action.transcriptPath
+        if (report !== undefined) ended.report = report
         return { ...map, agents: map.agents.map((a) => (a.id === action.id ? ended : a)) }
       }
-      if (current.transcriptPath === undefined && action.transcriptPath !== undefined) {
-        const withPath: MapAgent = { ...current, transcriptPath: action.transcriptPath }
-        return { ...map, agents: map.agents.map((a) => (a.id === action.id ? withPath : a)) }
-      }
-      return map
+      // The engine's SubagentStop hook reports 'completed' and may arrive before the real outcome,
+      // so an explicit failure or stop overrides it. endedAt is kept. A 'completed' never overrides.
+      const overrides =
+        current.status === 'completed' && (action.status === 'failed' || action.status === 'stopped')
+      const fillPath = current.transcriptPath === undefined && action.transcriptPath !== undefined
+      if (!overrides && !fillPath && report === undefined) return map
+      const next: MapAgent = { ...current }
+      if (overrides) next.status = action.status
+      if (fillPath) next.transcriptPath = action.transcriptPath
+      if (report !== undefined) next.report = report
+      return { ...map, agents: map.agents.map((a) => (a.id === action.id ? next : a)) }
     }
   }
 }

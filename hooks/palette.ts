@@ -64,6 +64,11 @@ export function styleFor(kind: NodeKind, status?: NodeStatus): NodeStyle {
         fill: 'none', stroke: 'none', strokeWidth: 0, font: '#333333',
         dashed: false, rounded: false, bold: true,
       }
+    case 'person':
+      return {
+        fill: '#F8F9FA', stroke: '#5F6368', strokeWidth: 1, font: '#202124',
+        dashed: false, rounded: true, bold: false,
+      }
     case 'session':
     case 'peer':
       if (status === 'busy') return { ...PEER_STYLE, stroke: '#1E88E5', strokeWidth: 3 }

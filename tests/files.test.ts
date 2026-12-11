@@ -12,8 +12,8 @@ const PLACEHOLDER = '(no goal yet: /map goal <text>)'
 const T0 = new Date(2026, 11, 11, 12, 0, 0).getTime()
 const STAMP = '2026-12-11'
 
-function record(id: string, name: string, cwd: string): string {
-  return JSON.stringify({ sessionId: id, name, status: 'busy', entrypoint: 'cli', cwd })
+function record(id: string, name: string, cwd: string, kind: string = 'interactive', entrypoint: string = 'cli'): string {
+  return JSON.stringify({ sessionId: id, name, status: 'busy', entrypoint, cwd, kind })
 }
 
 type Files = Map<string, { text: string; version: number }>
@@ -83,6 +83,7 @@ function world(on: On, files: Files) {
     }
   })
   on('session.id', () => ({ value: SID }))
+  on('session.redact', (_, e) => ({ value: e.text }))
   on('session.repo', () => ({ value: null }))
   on('command.register', () => ({ value: { command: 'map' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -95,8 +96,8 @@ function world(on: On, files: Files) {
   return { clock, session, put, hook }
 }
 
-function seedSessions(files: Files, put: (p: string, t: string) => void, extra: [string, string, string][] = []): void {
-  put(`${HOME}/.claude/sessions/1.json`, record(SID, 'Map work', `${HOME}/proj`))
+function seedSessions(files: Files, put: (p: string, t: string) => void, extra: [string, string, string][] = [], kind: string = 'interactive', entrypoint: string = 'cli'): void {
+  put(`${HOME}/.claude/sessions/1.json`, record(SID, 'Map work', `${HOME}/proj`, kind, entrypoint))
   extra.forEach(([id, name, cwd], i) => put(`${HOME}/.claude/sessions/${i + 2}.json`, record(id, name, cwd)))
   void files
 }
@@ -289,4 +290,105 @@ test('session.end other than clear removes the state file', async ($, on) => {
 
   await $.session.end({ reason: 'other', sessionId: SID, resume: { id: SID } })
   expect(files.has(STATE)).toBe(false)
+})
+
+// ---------------------------------------------------------------- which sessions write files
+
+const underHome = (files: Files): string[] =>
+  [...files.keys()].filter((p) => p.startsWith(`${HOME}/Documents/claude-maps/`) || p.startsWith(`${HOME}/.claude/session-map/state/`))
+
+test('a one-off run with no record of its own writes no file at all', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: false })
+  await $.prompt.submit(submit('Ship the map'))
+  for (let i = 0; i < 6; i++) await w.clock.advance(2000)
+
+  expect(underHome(files)).toEqual([])
+  expect(files.has(MACHINE)).toBe(false)
+  expect(files.has(STATE)).toBe(false)
+})
+
+test('a session that turns out to be a bg session starts writing within the next poll', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: false })
+  await $.prompt.submit(submit('Ship the map'))
+  await w.clock.advance(2000)
+  expect(underHome(files)).toEqual([])
+
+  seedSessions(files, w.put, [], 'bg', 'cli')
+  await w.clock.advance(5000)
+  await w.clock.advance(2000)
+
+  // The file was named at start, before the record (and its name) existed.
+  const names = mapFileNames(files)
+  expect(names).toHaveLength(1)
+  const file = names[0] as string
+  expect(file).toMatch(/-abcd1234\.drawio$/)
+  expect(readUserCells(fileAt(files, file).text).goal).toBe('Ship the map')
+  expect(JSON.parse(fileAt(files, STATE).text).mapFile).toBe(file)
+})
+
+test("a one-off run's record (interactive, sdk-cli) leaves nothing behind", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  seedSessions(files, w.put, [], 'interactive', 'sdk-cli')
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: false })
+  await $.prompt.submit(submit('Ship the map'))
+  for (let i = 0; i < 6; i++) await w.clock.advance(2000)
+
+  expect(mapFileNames(files)).toEqual([])
+  expect(files.has(STATE)).toBe(false)
+  expect(files.has(MACHINE)).toBe(false)
+})
+
+test('a desktop session whose record appears after start writes files within one poll and tick', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: false })
+  await $.prompt.submit(submit('Ship the map'))
+  await w.clock.advance(2000)
+  expect(underHome(files)).toEqual([])
+
+  seedSessions(files, w.put, [], 'interactive', 'claude-desktop')
+  await w.clock.advance(5000)
+  await w.clock.advance(2000)
+
+  const names = mapFileNames(files)
+  expect(names).toHaveLength(1)
+  expect(readUserCells(fileAt(files, names[0] as string).text).goal).toBe('Ship the map')
+  expect(files.has(STATE)).toBe(true)
+})
+
+// ---------------------------------------------------------------- the person's shapes
+
+test("a person's own shape shows in the pane outline and stays in the file", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  const f = fileAt(files, path)
+  const mine = '<mxCell id="mine1" value="My box" vertex="1" parent="1"><mxGeometry x="40" y="400" width="120" height="40" as="geometry"/></mxCell>'
+  const text = f.text.replace(/(<\/root>)/, `${mine}$1`)
+  expect(text).not.toBe(f.text)
+  files.set(path, { text, version: f.version + 1000 })
+  await w.clock.advance(5000)
+
+  const ui = await $.ui.mount({
+    plugin: 'session-map',
+    component: 'Pane',
+    requestId: 'session-map',
+    surface: 'terminal',
+    props: { title: 'Session map', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
+  })
+  const texts = (await ui.findAll({ type: 'Text' })).map((t) => t.text).join('\n')
+  expect(texts).toContain('Your shapes')
+  expect(texts).toContain('□ My box')
+  await ui.unmount()
+
+  await $.prompt.submit(submit('trigger a rewrite'))
+  await w.clock.advance(2000)
+  expect(fileAt(files, path).text).toContain('id="mine1"')
+  expect(fileAt(files, path).text).toContain('My box')
 })

@@ -302,10 +302,102 @@ test('agent.end without transcriptPath leaves it absent', async () => {
   expect(a.status).toBe('stopped')
   expect(a.transcriptPath).toBeUndefined()
 })
-test('agent.end on an ended agent only fills a missing transcriptPath', async () => {
-  let m = run(emptyMap(), start('a'), { type: 'agent.end', id: 'a', status: 'completed', at: 9 })
-  m = reduce(m, { type: 'agent.end', id: 'a', status: 'failed', at: 50, transcriptPath: '/t1' })
-  expect(m.agents[0]).toMatchObject({ status: 'completed', endedAt: 9, transcriptPath: '/t1' })
-  m = reduce(m, { type: 'agent.end', id: 'a', status: 'stopped', at: 60, transcriptPath: '/t2' })
-  expect(m.agents[0]).toMatchObject({ status: 'completed', endedAt: 9, transcriptPath: '/t1' })
+type EndStatus = Exclude<SessionMap['agents'][number]['status'], 'running'>
+const END_STATUSES: EndStatus[] = ['completed', 'failed', 'stopped']
+const agentOf = (m: SessionMap) => must(m.agents[0], 'agent')
+const endedMap = (status: EndStatus, extra: { transcriptPath?: string; report?: string } = {}) =>
+  run(emptyMap(), start('a'), { type: 'agent.end', id: 'a', status, at: 9, ...extra })
+
+test('agent.end on a running agent stores a given report', async () => {
+  expect(agentOf(endedMap('completed', { report: 'done' })).report).toBe('done')
+})
+test('agent.end without a report leaves report absent', async () => {
+  expect(agentOf(endedMap('completed')).report).toBeUndefined()
+})
+test('agent.end on an unknown id returns the same map and does not mutate a frozen input', async () => {
+  const m = deepFreeze(run(emptyMap(), start('a')))
+  expect(reduce(m, { type: 'agent.end', id: 'zzz', status: 'failed', at: 3, report: 'r' })).toBe(m)
+})
+test('agent.end on a frozen map with an ended agent does not mutate it', async () => {
+  const m = deepFreeze(endedMap('completed'))
+  const out = reduce(m, { type: 'agent.end', id: 'a', status: 'failed', at: 50, transcriptPath: '/t', report: 'r' })
+  expect(agentOf(m)).toMatchObject({ status: 'completed', endedAt: 9 })
+  expect(agentOf(m).transcriptPath).toBeUndefined()
+  expect(agentOf(out).status).toBe('failed')
+})
+test('a failed end overrides a completed one but endedAt stays the first', async () => {
+  const m = reduce(endedMap('completed'), { type: 'agent.end', id: 'a', status: 'failed', at: 50 })
+  expect(agentOf(m)).toMatchObject({ status: 'failed', endedAt: 9 })
+})
+test('a stopped end overrides a completed one but endedAt stays the first', async () => {
+  const m = reduce(endedMap('completed'), { type: 'agent.end', id: 'a', status: 'stopped', at: 50 })
+  expect(agentOf(m)).toMatchObject({ status: 'stopped', endedAt: 9 })
+})
+test('a completed end never overrides failed', async () => {
+  const m = reduce(endedMap('failed'), { type: 'agent.end', id: 'a', status: 'completed', at: 50 })
+  expect(agentOf(m)).toMatchObject({ status: 'failed', endedAt: 9 })
+})
+test('a completed end never overrides stopped', async () => {
+  const m = reduce(endedMap('stopped'), { type: 'agent.end', id: 'a', status: 'completed', at: 50 })
+  expect(agentOf(m)).toMatchObject({ status: 'stopped', endedAt: 9 })
+})
+test('a repeated end with the same status changes nothing in status or endedAt', async () => {
+  for (const st of END_STATUSES) {
+    const m = reduce(endedMap(st), { type: 'agent.end', id: 'a', status: st, at: 50 })
+    expect(agentOf(m)).toMatchObject({ status: st, endedAt: 9 })
+  }
+})
+test('a missing transcriptPath is filled by a later end', async () => {
+  const m = reduce(endedMap('completed'), { type: 'agent.end', id: 'a', status: 'completed', at: 50, transcriptPath: '/t1' })
+  expect(agentOf(m).transcriptPath).toBe('/t1')
+})
+test('an existing transcriptPath is never replaced, even by an overriding status', async () => {
+  const m = reduce(endedMap('completed', { transcriptPath: '/t1' }), { type: 'agent.end', id: 'a', status: 'failed', at: 50, transcriptPath: '/t2' })
+  expect(agentOf(m)).toMatchObject({ status: 'failed', transcriptPath: '/t1' })
+})
+test('a later end sets a report on an ended agent', async () => {
+  const m = reduce(endedMap('completed'), { type: 'agent.end', id: 'a', status: 'completed', at: 50, report: 'late' })
+  expect(agentOf(m).report).toBe('late')
+})
+test('a report is set even when the later end loses on status', async () => {
+  const m = reduce(endedMap('failed'), { type: 'agent.end', id: 'a', status: 'completed', at: 50, report: 'late' })
+  expect(agentOf(m)).toMatchObject({ status: 'failed', report: 'late' })
+})
+test('report is trimmed', async () => {
+  expect(agentOf(endedMap('completed', { report: '  \n hello  world \t' })).report).toBe('hello  world')
+})
+test('an empty or blank report is not stored', async () => {
+  for (const r of ['', '   ', '\n\t ']) {
+    const a = agentOf(endedMap('completed', { report: r }))
+    expect(a.report).toBeUndefined()
+    expect('report' in a && a.report !== undefined).toBe(false)
+  }
+})
+test('a blank report keeps an earlier report', async () => {
+  const m = reduce(endedMap('completed', { report: 'first' }), { type: 'agent.end', id: 'a', status: 'completed', at: 50, report: '   ' })
+  expect(agentOf(m).report).toBe('first')
+})
+test('a report of exactly 600 chars is kept whole', async () => {
+  expect(agentOf(endedMap('completed', { report: 'r'.repeat(600) })).report).toBe('r'.repeat(600))
+})
+test('a report over 600 chars is cut to 599 + ellipsis (600 long)', async () => {
+  const r = must(agentOf(endedMap('completed', { report: 'r'.repeat(601) })).report, 'report')
+  expect(r).toBe('r'.repeat(599) + '…')
+  expect(r.length).toBe(600)
+})
+test('a long padded report is trimmed before the cut', async () => {
+  const r = agentOf(endedMap('completed', { report: '   ' + 'r'.repeat(600) + '   ' })).report
+  expect(r).toBe('r'.repeat(600))
+})
+test('every status pair: first end wins unless completed is overridden by failed/stopped', async () => {
+  for (const first of END_STATUSES) {
+    for (const second of END_STATUSES) {
+      const m = reduce(endedMap(first), { type: 'agent.end', id: 'a', status: second, at: 50 })
+      const a = agentOf(m)
+      expect(a.endedAt).toBe(9)
+      if (first === 'completed') expect(a.status).toBe(second)
+      else if (second === 'completed' || second === first) expect(a.status).toBe(first)
+      // failed <-> stopped is not covered by the contract
+    }
+  }
 })

@@ -1,6 +1,6 @@
 // session-map: the draw.io writer. Pure: builds the mxfile text, keeps the person's cells, and reads back their two editable cells.
 
-import type { Layout, LayoutEdge, LayoutNode, UserCells } from '../types'
+import type { Layout, LayoutEdge, LayoutNode, PersonShapes, UserCells } from '../types'
 import { styleFor } from './palette'
 import { childElements, diagramModel, escapeAttr, stripHtml } from './xml'
 import type { XmlElement } from './xml'
@@ -160,4 +160,105 @@ export function readUserCells(xml: string): UserCells {
   if (goal) out.goal = stripHtml(cellText(goal))
   if (note) out.note = stripHtml(cellText(note))
   return out
+}
+
+/** A person vertex that can be drawn: its own geometry and the id of its parent (undefined or '1' for the page root). */
+type PersonVertex = {
+  id: string
+  parent: string | undefined
+  x: number
+  y: number
+  w: number
+  h: number
+  label: string
+  tooltip: string
+  link: string | undefined
+}
+
+/** A finite number from an attribute, or the fallback when the attribute is absent or not a number. */
+function geometryNumber(value: string | undefined, fallback: number): number {
+  if (value === undefined || value === '') return fallback
+  const n = Number(value)
+  return Number.isFinite(n) ? n : fallback
+}
+
+/** The mxCell that carries style, parent, source and target: the element itself, or the one inside a UserObject wrapper. */
+function innerCell(el: XmlElement): XmlElement | null {
+  if (el.name === 'mxCell') return el
+  return childElements(el.raw, el.name).find((c) => c.name === 'mxCell') ?? null
+}
+
+function cellGeometry(cell: XmlElement): XmlElement | undefined {
+  return childElements(cell.raw, 'mxCell').find((c) => c.name === 'mxGeometry')
+}
+
+/** Absolute page position of a vertex, adding the positions of person-vertex parents. null when a parent is not a person vertex, or the parents form a cycle. */
+function absolutePosition(
+  v: PersonVertex,
+  byId: Map<string, PersonVertex>,
+  seen: Set<string>,
+): { x: number; y: number } | null {
+  if (v.parent === undefined || v.parent === '1') return { x: v.x, y: v.y }
+  const parent = byId.get(v.parent)
+  if (!parent || seen.has(v.id)) return null
+  seen.add(v.id)
+  const up = absolutePosition(parent, byId, seen)
+  return up ? { x: up.x + v.x, y: up.y + v.y } : null
+}
+
+/** The shapes the person drew on the cc-map page: vertices as person nodes (absolute positions, document order), then edges with both ends. Never throws; empty when the page cannot be read. */
+export function readPersonCells(xml: string): PersonShapes {
+  const page = childElements(xml, 'mxfile').find((el) => el.name === 'diagram' && el.attrs.id === MAP_DIAGRAM_ID)
+  const cells = page ? rootCells(page) : null
+  if (!cells) return { nodes: [], edges: [] }
+
+  const vertices: PersonVertex[] = []
+  const byId = new Map<string, PersonVertex>()
+  const edges: LayoutEdge[] = []
+  for (const el of cells) {
+    if (!isPersonCell(el)) continue
+    const id = el.attrs.id ?? ''
+    const cell = innerCell(el)
+    if (!cell) continue
+
+    if (cell.attrs.edge === '1') {
+      const from = cell.attrs.source
+      const to = cell.attrs.target
+      if (from !== undefined && to !== undefined) edges.push({ id, from, to })
+      continue
+    }
+    if (cell.attrs.vertex !== '1' || byId.has(id)) continue
+    const g = cellGeometry(cell)
+    if (!g) continue
+    const w = geometryNumber(g.attrs.width, NaN)
+    const h = geometryNumber(g.attrs.height, NaN)
+    if (!(w > 0 && h > 0)) continue
+
+    const full = stripHtml(el.attrs.label ?? el.attrs.value ?? '')
+    const v: PersonVertex = {
+      id,
+      parent: cell.attrs.parent,
+      x: geometryNumber(g.attrs.x, 0),
+      y: geometryNumber(g.attrs.y, 0),
+      w,
+      h,
+      label: full.split('\n')[0] ?? '',
+      tooltip: el.attrs.tooltip ?? full,
+      link: el.attrs.link,
+    }
+    vertices.push(v)
+    byId.set(id, v)
+  }
+
+  const nodes: LayoutNode[] = []
+  for (const v of vertices) {
+    const pos = absolutePosition(v, byId, new Set())
+    if (!pos) continue
+    const node: LayoutNode = {
+      id: v.id, kind: 'person', x: pos.x, y: pos.y, w: v.w, h: v.h, label: v.label, tooltip: v.tooltip,
+    }
+    if (v.link !== undefined) node.link = v.link
+    nodes.push(node)
+  }
+  return { nodes, edges }
 }

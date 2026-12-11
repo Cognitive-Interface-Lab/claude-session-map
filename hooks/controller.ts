@@ -3,8 +3,8 @@
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Timer } from 'claude-code'
-import type { MapAction, MapView, SessionMap } from '../types'
-import { buildDrawio, readUserCells } from './drawio'
+import type { MapAction, MapView, PersonShapes, SessionMap } from '../types'
+import { buildDrawio, readPersonCells, readUserCells } from './drawio'
 import { GOAL_PLACEHOLDER, NOTE_PLACEHOLDER, layoutSession } from './layout'
 import {
   fileVersion,
@@ -28,6 +28,12 @@ import { emptyMap, reduce } from './model'
 const mapAtom = atom({ plugin: 'session-map', key: 'map' } as const, emptyMap(), { shape: 'map-1' })
 const initialView: MapView = { zoom: 1, panX: 0, panY: 0, collapsed: [] }
 const viewAtom = atom({ plugin: 'session-map', key: 'view' } as const, initialView, { shape: 'view-1' })
+const extrasAtom = atom({ plugin: 'session-map', key: 'extras' } as const, { nodes: [], edges: [] } as PersonShapes, {
+  shape: 'extras-1',
+})
+
+// A `-p` run's record says kind 'interactive', entrypoint 'sdk-cli' (seen 2026-12-11), so the entrypoint is what tells a real session.
+const ACTIVE_ENTRYPOINTS: ReadonlySet<string> = new Set(['cli', 'claude-desktop'])
 
 let paths: Paths | undefined
 let mapFile: string | undefined
@@ -35,9 +41,10 @@ let lastSeenVersion: number | null = null
 let dirty = false
 let flushing = false
 let polling = false
+let active = false
 let timers: Timer[] = []
 
-// The pane reads and changes the atoms only through these three.
+// The pane reads and changes the atoms only through these.
 export async function getMap($: EngineInterface): Promise<SessionMap> {
   return read($, mapAtom)
 }
@@ -48,6 +55,17 @@ export async function getView($: EngineInterface): Promise<MapView> {
 
 export async function updateView($: EngineInterface, change: (view: MapView) => MapView): Promise<void> {
   await update($, viewAtom, change)
+}
+
+export async function getExtras($: EngineInterface): Promise<PersonShapes> {
+  return read($, extrasAtom)
+}
+
+// Reads the person's shapes out of the map file's text. The atom changes only when the shapes differ.
+async function setExtras($: EngineInterface, fileText: string): Promise<void> {
+  const next = readPersonCells(fileText)
+  const current: PersonShapes = await read($, extrasAtom)
+  if (JSON.stringify(next) !== JSON.stringify(current)) await update($, extrasAtom, () => next)
 }
 
 export function currentMapFile(): string | undefined {
@@ -102,6 +120,7 @@ export async function setNote($: EngineInterface, text: string): Promise<void> {
 
 // Takes in what the person typed into the map file. Only changes against the map are applied.
 async function absorbEdits($: EngineInterface, fileText: string): Promise<void> {
+  await setExtras($, fileText)
   const cells = readUserCells(fileText)
   if (!cells.ok) return
 
@@ -131,7 +150,7 @@ async function absorbEdits($: EngineInterface, fileText: string): Promise<void> 
 
 // Writes the map file and the session's state file, when anything changed.
 async function flush($: EngineInterface): Promise<void> {
-  if (!paths || !mapFile || flushing || !dirty) return
+  if (!active || !paths || !mapFile || flushing || !dirty) return
   const p = paths
   const file = mapFile
   flushing = true
@@ -165,6 +184,14 @@ async function poll($: EngineInterface): Promise<void> {
   const file = mapFile
   polling = true
   try {
+    if (!active) {
+      const id = await $.session.id()
+      const record = (await sessionRecords($, p)).find(r => r.sessionId === id)
+      if (!ACTIVE_ENTRYPOINTS.has(record?.entrypoint ?? '')) return
+      active = true
+      dirty = true
+    }
+
     const v = await fileVersion($, file)
     if (v !== null && v !== lastSeenVersion) {
       const text = await readText($, file)
@@ -203,11 +230,12 @@ async function poll($: EngineInterface): Promise<void> {
 }
 
 // Works out the paths and the map file for this session, then records the session in the map.
-export async function start($: EngineInterface, cwd: string): Promise<void> {
+export async function start($: EngineInterface, cwd: string, isInteractive: boolean): Promise<void> {
   const p = await resolvePaths($)
   paths = p
   const id = await $.session.id()
   const record = (await sessionRecords($, p)).find(r => r.sessionId === id)
+  active = isInteractive || ACTIVE_ENTRYPOINTS.has(record?.entrypoint ?? '')
   const now = await $.clock.now()
   await dispatch($, {
     type: 'session',
@@ -220,6 +248,8 @@ export async function start($: EngineInterface, cwd: string): Promise<void> {
   const map: SessionMap = await read($, mapAtom)
   mapFile = await findMapFile($, p, map)
   lastSeenVersion = await fileVersion($, mapFile)
+  const existing = await readText($, mapFile)
+  if (existing !== null) await setExtras($, existing)
   dirty = true
 }
 
@@ -229,12 +259,12 @@ export async function endSession($: EngineInterface, clearing: boolean): Promise
   await flush($)
   const map: SessionMap = await read($, mapAtom)
   if (clearing) {
-    if (paths) await removeState($, paths, map.session.id)
+    if (paths && active) await removeState($, paths, map.session.id)
     await update($, mapAtom, () => emptyMap())
-    await start($, map.session.cwd)
+    await start($, map.session.cwd, active)
   } else {
     cancelTimers()
-    if (paths) await removeState($, paths, map.session.id)
+    if (paths && active) await removeState($, paths, map.session.id)
   }
 }
 

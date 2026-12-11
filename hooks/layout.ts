@@ -7,6 +7,7 @@ import type {
   LayoutNode,
   MapAgent,
   MapTask,
+  PersonShapes,
   SessionMap,
 } from '../types'
 
@@ -117,6 +118,7 @@ function agentTooltip(a: MapAgent): string {
   if (a.lastTool !== undefined) lines.push(`last ${a.lastTool}`)
   lines.push(`${a.toolCount} tool calls`)
   if (a.transcriptPath !== undefined) lines.push(a.transcriptPath)
+  if (a.report !== undefined) lines.push('', `report: ${a.report}`)
   return lines.join('\n')
 }
 
@@ -257,4 +259,24 @@ export function layoutSession(map: SessionMap, collapsed: readonly string[]): La
   const height = Math.max(0, ...nodes.map((n) => n.y + n.h)) + M
 
   return { width, height, nodes, edges: ctx.edges }
+}
+
+/**
+ * The layout with the person's shapes added. Nodes: the layout's, then the extras whose id the layout does not hold.
+ * Edges: the layout's, then the extras'. When a node lands left of or above the origin, every node moves by the same
+ * amount on that axis, so the person's placement stays relative to the mod's nodes. Pure: nothing is mutated.
+ */
+export function withPersonShapes(layout: Layout, extras: PersonShapes): Layout {
+  if (extras.nodes.length === 0 && extras.edges.length === 0) return layout
+  const have = new Set(layout.nodes.map((n) => n.id))
+  const all = [...layout.nodes, ...extras.nodes.filter((n) => !have.has(n.id))]
+  const minX = Math.min(0, ...all.map((n) => n.x))
+  const minY = Math.min(0, ...all.map((n) => n.y))
+  const dx = minX < 0 ? M - minX : 0
+  const dy = minY < 0 ? M - minY : 0
+  const nodes = all.map((n) => ({ ...n, x: n.x + dx, y: n.y + dy }))
+  const edges = [...layout.edges, ...extras.edges]
+  const width = Math.max(0, ...nodes.map((n) => n.x + n.w)) + M
+  const height = Math.max(0, ...nodes.map((n) => n.y + n.h)) + M
+  return { width, height, nodes, edges }
 }

@@ -1,5 +1,5 @@
 // session-map: the text outline the terminal pane draws. Pure: map in, lines out, no I/O.
-import type { MapAgent, MapTask, SessionMap } from '../types'
+import type { MapAgent, MapTask, PersonShapes, SessionMap } from '../types'
 import { agentNodeId, taskNodeId } from './layout'
 
 export type OutlineLine = { text: string; nodeId?: string; tone: 'normal' | 'dim' | 'active' | 'done' | 'failed' }
@@ -122,7 +122,21 @@ function fit(text: string, width: number): string {
   return text.length > width ? `${text.slice(0, width - 1)}…` : text
 }
 
-export function outline(map: SessionMap, opts: { columns: number; selected?: string; collapsed?: readonly string[] }): OutlineLine[] {
+/** The shapes the person drew in the file, one line each, after everything the mod draws. */
+function shapeLines(extras: PersonShapes): OutlineLine[] {
+  if (extras.nodes.length === 0) return []
+  const lines: OutlineLine[] = [{ text: 'Your shapes', tone: 'dim' }]
+  for (const node of extras.nodes) {
+    const label = oneLine(node.label.trim())
+    lines.push({ text: `  □ ${label === '' ? '(no label)' : label}`, nodeId: node.id, tone: 'normal' })
+  }
+  return lines
+}
+
+export function outline(
+  map: SessionMap,
+  opts: { columns: number; selected?: string; collapsed?: readonly string[]; extras?: PersonShapes },
+): OutlineLine[] {
   const collapsed = new Set(opts.collapsed ?? [])
   const width = Math.max(MIN_COLUMNS, opts.columns)
   const lines = [
@@ -131,6 +145,7 @@ export function outline(map: SessionMap, opts: { columns: number; selected?: str
     ...agentLines(map.agents, collapsed),
     nowLine(map),
     noteLine(map),
+    ...shapeLines(opts.extras ?? { nodes: [], edges: [] }),
   ]
   return lines.map((line) => {
     const marked = markSelected(line, opts.selected)

@@ -4,9 +4,10 @@
 
 import type { On } from 'claude-code'
 
-import type { LayoutNode } from '../types'
+import type { LayoutNode, PersonShapes } from '../types'
 import {
   currentMapFile,
+  getExtras,
   getMap,
   getView,
   messageAgent,
@@ -16,7 +17,7 @@ import {
   setNote,
   updateView,
 } from './controller'
-import { agentNodeId, layoutSession } from './layout'
+import { agentNodeId, layoutSession, withPersonShapes } from './layout'
 import { outline } from './outline'
 import type { OutlineLine } from './outline'
 import { toSvg } from './svg'
@@ -39,6 +40,10 @@ function statusMark(status: LayoutNode['status']): string {
   return '○'
 }
 
+function nodeMark(node: LayoutNode): string {
+  return node.kind === 'person' ? '□' : statusMark(node.status)
+}
+
 function toneColor(tone: OutlineLine['tone']): string | undefined {
   if (tone === 'active') return 'suggestion'
   if (tone === 'done') return 'success'
@@ -54,11 +59,13 @@ export function registerPane(on: On): void {
 
     const sessionMap = await getMap($)
     const view = await getView($)
-    const layout = layoutSession(sessionMap, view.collapsed)
+    const extras = await getExtras($)
+    const layout = withPersonShapes(layoutSession(sessionMap, view.collapsed), extras)
     const lines = outline(sessionMap, {
       columns: e.props.bodyColumns,
       selected: view.selected,
       collapsed: view.collapsed,
+      extras,
     })
     const selected = view.selected
     const selectedNode = layout.nodes.find((n) => n.id === selected)
@@ -138,12 +145,12 @@ export function registerPane(on: On): void {
       ) : null
 
     const selectButtons = layout.nodes
-      .filter((n) => n.kind === 'session' || n.kind === 'agent' || n.kind === 'task')
+      .filter((n) => n.kind === 'session' || n.kind === 'agent' || n.kind === 'task' || n.kind === 'person')
       .slice(0, MAX_SELECT)
       .map((n) => (
         <Button
           key={`select-${n.id}`}
-          label={`${statusMark(n.status)} ${n.label.slice(0, LABEL_CHARS)}`}
+          label={`${nodeMark(n)} ${n.label.slice(0, LABEL_CHARS)}`}
           onPress={async () => {
             await updateView($, (v) => ({
               ...v,

@@ -94,7 +94,7 @@ export async function fileVersion($: EngineInterface, path: string): Promise<num
   }
 }
 
-export type SessionRecord = { sessionId: string; name: string; status: string; entrypoint: string; cwd: string }
+export type SessionRecord = { sessionId: string; name: string; status: string; entrypoint: string; cwd: string; kind: string }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : null
@@ -126,6 +126,7 @@ export async function sessionRecords($: EngineInterface, paths: Paths): Promise<
       status: text(rec.status),
       entrypoint: text(rec.entrypoint),
       cwd: text(rec.cwd),
+      kind: text(rec.kind),
     })
   }
   return records

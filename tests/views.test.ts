@@ -1,10 +1,11 @@
 import { expect, test } from 'claude-code/testing'
-import { GOAL_PLACEHOLDER, NOTE_PLACEHOLDER, agentNodeId, layoutSession, taskNodeId } from '../hooks/layout'
+import { GOAL_PLACEHOLDER, NOTE_PLACEHOLDER, agentNodeId, layoutSession, taskNodeId, withPersonShapes } from '../hooks/layout'
+import { styleFor } from '../hooks/palette'
 import { toSvg } from '../hooks/svg'
 import { outline } from '../hooks/outline'
 import { layoutMachine } from '../hooks/machine'
 import { emptyMap } from '../hooks/model'
-import type { Layout, LayoutNode, MapAgent, MapView, PeerSession, SessionMap } from '../types'
+import type { Layout, LayoutNode, MapAgent, MapView, NodeStatus, PeerSession, PersonShapes, SessionMap } from '../types'
 
 // Narrows a possibly-undefined value (indexed or optional lookup) for the strict typecheck.
 // Fails the test with a clear message instead of a bare TypeError.
@@ -443,4 +444,139 @@ test('machine: up to 8 running agents, then a "+N more running" node', () => {
   const l8 = layoutMachine([peer('p1', 'one', { map: m })])
   expect(l8.nodes.filter((n) => n.kind === 'agent' && !n.label.includes('more running')).length).toBe(8)
   expect(l8.nodes.some((n) => n.label.includes('more running'))).toBe(false)
+})
+
+// ---------------- person shapes ----------------
+
+const person = (id: string, x: number, y: number, label = id): LayoutNode => ({
+  id, kind: 'person', x, y, w: 100, h: 40, label, tooltip: label,
+})
+// The margin layoutSession leaves left of / above its first node, derived from the empty map.
+const MARGIN = Math.min(...layoutSession(emptyMap(), []).nodes.map((n) => n.x))
+
+test('shapes: no extras returns the very same layout object', () => {
+  const l = layoutSession(sample(), [])
+  expect(withPersonShapes(l, { nodes: [], edges: [] })).toBe(l)
+})
+
+test('shapes: nodes appended after the layout, duplicates by id skipped, edges appended', () => {
+  const l = layoutSession(emptyMap(), [])
+  const extras: PersonShapes = {
+    nodes: [person('p1', 700, 30), person('cc-session', 900, 900), person('p2', 760, 30)],
+    edges: [{ id: 'pe1', from: 'p1', to: 'cc-session' }],
+  }
+  const out = withPersonShapes(l, extras)
+  expect(out.nodes.map((n) => n.id)).toEqual([...l.nodes.map((n) => n.id), 'p1', 'p2'])
+  expect(out.nodes.filter((n) => n.id === 'cc-session').length).toBe(1)
+  expect(byId(out, 'cc-session').x).toBe(byId(l, 'cc-session').x)
+  expect(out.edges.map((e) => e.id)).toEqual([...l.edges.map((e) => e.id), 'pe1'])
+  expect(out.nodes.filter((n) => n.kind === 'person').length).toBe(2)
+})
+
+test('shapes: edges-only extras still produce a new layout with the edges', () => {
+  const l = layoutSession(sample(), [])
+  const out = withPersonShapes(l, { nodes: [], edges: [{ id: 'pe', from: 'cc-session', to: 'cc-plan' }] })
+  expect(out.edges.length).toBe(l.edges.length + 1)
+})
+
+test('shapes: no negative coordinates leaves positions alone; size = max edge + margin', () => {
+  const l = layoutSession(emptyMap(), [])
+  const out = withPersonShapes(l, { nodes: [person('p1', 1000, 500)], edges: [] })
+  for (const n of l.nodes) expect([byId(out, n.id).x, byId(out, n.id).y]).toEqual([n.x, n.y])
+  expect([byId(out, 'p1').x, byId(out, 'p1').y]).toEqual([1000, 500])
+  expect(out.width).toBe(1100 + MARGIN)
+  expect(out.height).toBe(540 + MARGIN)
+})
+
+test('shapes: negative x shifts only x so the smallest x equals the margin; relative positions kept', () => {
+  const l = layoutSession(emptyMap(), [])
+  const out = withPersonShapes(l, { nodes: [person('p1', -50, 70)], edges: [] })
+  const xs = out.nodes.map((n) => n.x)
+  const ys = out.nodes.map((n) => n.y)
+  expect(Math.min(...xs)).toBe(MARGIN)
+  expect(byId(out, 'p1').x).toBe(MARGIN)
+  expect(byId(out, 'p1').y).toBe(70)
+  const dx = byId(out, 'cc-user-goal').x - byId(l, 'cc-user-goal').x
+  for (const n of l.nodes) expect([byId(out, n.id).x - n.x, byId(out, n.id).y]).toEqual([dx, n.y])
+  expect(Math.min(...ys)).toBe(Math.min(...l.nodes.map((n) => n.y), 70))
+  expect(out.width).toBe(Math.max(...out.nodes.map((n) => n.x + n.w)) + MARGIN)
+  expect(out.height).toBe(Math.max(...out.nodes.map((n) => n.y + n.h)) + MARGIN)
+})
+
+test('shapes: negative y shifts only y; both negative shifts both', () => {
+  const l = layoutSession(emptyMap(), [])
+  const outY = withPersonShapes(l, { nodes: [person('p1', 800, -30)], edges: [] })
+  expect(byId(outY, 'p1').y).toBe(MARGIN)
+  expect(byId(outY, 'p1').x).toBe(800)
+  expect(byId(outY, 'cc-user-goal').x).toBe(byId(l, 'cc-user-goal').x)
+  const shift = byId(outY, 'cc-user-goal').y - byId(l, 'cc-user-goal').y
+  expect(shift).toBe(MARGIN + 30)
+  const both = withPersonShapes(l, { nodes: [person('p1', -10, -10)], edges: [] })
+  expect([byId(both, 'p1').x, byId(both, 'p1').y]).toEqual([MARGIN, MARGIN])
+  expect(both.height).toBe(Math.max(...both.nodes.map((n) => n.y + n.h)) + MARGIN)
+})
+
+test('shapes: inputs are not mutated', () => {
+  const l = layoutSession(sample(), [])
+  const extras: PersonShapes = { nodes: [person('p1', -50, -50)], edges: [{ id: 'pe', from: 'p1', to: 'cc-session' }] }
+  const lBefore = JSON.stringify(l)
+  const eBefore = JSON.stringify(extras)
+  withPersonShapes(l, extras)
+  expect(JSON.stringify(l)).toBe(lBefore)
+  expect(JSON.stringify(extras)).toBe(eBefore)
+})
+
+test('outline: your shapes section after the map lines, tone and ids', () => {
+  const m = sample()
+  const base = outline(m, { columns: 200 })
+  const lines = outline(m, {
+    columns: 200,
+    extras: { nodes: [person('p1', 0, 0, 'Check logs'), person('p2', 0, 0, '')], edges: [] },
+  })
+  expect(lines.length).toBe(base.length + 3)
+  expect(lines.slice(0, base.length)).toEqual(base)
+  const tail = lines.slice(-3)
+  expect(tail[0]?.text).toBe('Your shapes')
+  expect(tail[0]?.tone).toBe('dim')
+  expect(tail[1]).toEqual({ text: '  □ Check logs', nodeId: 'p1', tone: 'normal' })
+  expect(tail[2]).toEqual({ text: '  □ (no label)', nodeId: 'p2', tone: 'normal' })
+})
+
+test('outline: empty extras equals no extras; long labels are cut to columns', () => {
+  const m = sample()
+  expect(outline(m, { columns: 60, extras: { nodes: [], edges: [] } })).toEqual(outline(m, { columns: 60 }))
+  const long = 'x'.repeat(300)
+  const lines = outline(m, { columns: 60, extras: { nodes: [person('p1', 0, 0, long)], edges: [] } })
+  const last = must(lines[lines.length - 1], 'last line')
+  expect(last.nodeId).toBe('p1')
+  expect(last.text.length).toBeLessThanOrEqual(60)
+  expect(last.text.startsWith('  □ xxx')).toBe(true)
+})
+
+test('layout: agent tooltip carries the report after a blank line, only when set', () => {
+  const m = emptyMap()
+  m.agents = [agent('a1', { report: 'found 3 bugs' }), agent('a2')]
+  const l = layoutSession(m, [])
+  expect(byId(l, agentNodeId('a1')).tooltip).toContain('\n\nreport: found 3 bugs')
+  expect(byId(l, agentNodeId('a2')).tooltip).not.toContain('report:')
+})
+
+test('palette: person style is the same for every status', () => {
+  const statuses: (NodeStatus | undefined)[] = [undefined, 'pending', 'in_progress', 'completed', 'running', 'failed', 'stopped', 'busy', 'idle']
+  for (const s of statuses) {
+    const st = styleFor('person', s)
+    expect([st.fill, st.stroke, st.font, st.dashed, st.rounded, st.bold]).toEqual(['#F8F9FA', '#5F6368', '#202124', false, true, false])
+  }
+})
+
+test('svg: person shapes draw their label and an edge to a mod node', () => {
+  const base = layoutSession(emptyMap(), [])
+  const withShape = withPersonShapes(base, {
+    nodes: [person('p1', 700, 40, 'My idea')],
+    edges: [{ id: 'pe1', from: 'p1', to: 'cc-session' }],
+  })
+  const svg = toSvg(withShape, VIEW, OPTS)
+  expect(svg).toContain('My idea')
+  const arrows = (s: string) => s.split('marker-end="url(#arr)"').length - 1
+  expect(arrows(svg)).toBe(arrows(toSvg(base, VIEW, OPTS)) + 1)
 })

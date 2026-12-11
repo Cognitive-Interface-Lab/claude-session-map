@@ -20,6 +20,8 @@ export type MapAgent = {
   lastTool?: string
   toolCount: number
   transcriptPath?: string
+  /** the agent's final report, cut to 600 chars */
+  report?: string
 }
 
 export type MapSession = {
@@ -57,11 +59,11 @@ export type MapAction =
   | { type: 'task.update'; id: string; status?: TaskStatus | 'deleted'; subject?: string }
   | { type: 'todos'; todos: { content: string; status: TaskStatus }[] }
   | { type: 'agent.start'; id: string; parentId?: string; agentType: string; description: string; at: number }
-  | { type: 'agent.end'; id: string; status: Exclude<AgentRunStatus, 'running'>; at: number; transcriptPath?: string }
+  | { type: 'agent.end'; id: string; status: Exclude<AgentRunStatus, 'running'>; at: number; transcriptPath?: string; report?: string }
 
 export type MapView = { zoom: number; panX: number; panY: number; selected?: string; collapsed: string[] }
 
-export type NodeKind = 'goal' | 'note' | 'header' | 'task' | 'session' | 'agent' | 'peer'
+export type NodeKind = 'goal' | 'note' | 'header' | 'task' | 'session' | 'agent' | 'peer' | 'person'
 export type NodeStatus = TaskStatus | AgentRunStatus | 'busy' | 'idle'
 export type LayoutNode = {
   /** generated ids start with "cc-"; cc-user-goal and cc-user-note are the person's editable cells */
@@ -100,8 +102,11 @@ export type PeerSession = {
 /** What the person wrote in the editable cells of the .drawio file. ok is false when the file could not be read. */
 export type UserCells = { goal?: string; note?: string; ok: boolean }
 
+/** Shapes the person drew in the .drawio file (cells whose id does not start with cc-), as the pane draws them. */
+export type PersonShapes = { nodes: LayoutNode[]; edges: LayoutEdge[] }
+
 declare module 'claude-code' {
   interface PluginState {
-    'session-map': { map: Shaped<SessionMap>; view: Shaped<MapView> }
+    'session-map': { map: Shaped<SessionMap>; view: Shaped<MapView>; extras: Shaped<PersonShapes> }
   }
 }

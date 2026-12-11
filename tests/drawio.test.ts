@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import { inflateRaw } from '../hooks/inflate'
 import { childElements, decodeEntities, diagramModel, escapeAttr, stripHtml } from '../hooks/xml'
-import { buildDrawio, readUserCells } from '../hooks/drawio'
+import { buildDrawio, readPersonCells, readUserCells } from '../hooks/drawio'
 import type { Layout, LayoutNode } from '../types'
 
 // Narrows a possibly-undefined value (indexed or optional lookup) for the strict typecheck.
@@ -286,4 +286,153 @@ test('rebuilding identical input is stable', async () => {
   const a = buildDrawio(BASE, { pageName: 'p' })
   expect(buildDrawio(BASE, { pageName: 'p' })).toBe(a)
   expect(buildDrawio(BASE, { pageName: 'p', existing: a })).toBe(a)
+})
+
+// ---- readPersonCells ----
+
+// deflateRaw(encodeURIComponent(model)) of a model with one person vertex "zz": "<b>Packed</b><br>two" at (5,6) 70x30
+const PACKED =
+  'jZFLDsIwDERP431wRNlTaFdIXCEQq6lICQqGfk6PqNNWLCqx87zJWLYDOm+6MpqHOwVLHvQRdB5DYKmaLifvAVVtQR8AUQEiYLHibkZXPUykO/8TGAZJvI1/kSDAzDPo/QUwq77F2VxvZCcMWMzO/DROhNuQGlJk6lanGlEaqaTQEMceUKXAVgK9qExUW1t2QnaylHJUVy511ImZp+hq7rqsD1ikC0xyufTo/XzEBw=='
+
+const V = (id: string, geo: string, extra = '') => `<mxCell id="${id}" value="${id}" vertex="1" ${extra}>${geo}</mxCell>`
+const G = (x: number | string, y: number | string, w: number | string, h: number | string) =>
+  `<mxGeometry x="${x}" y="${y}" width="${w}" height="${h}" as="geometry"/>`
+const file = (cells: string) => `<mxfile>${page('cc-map', model(cells))}</mxfile>`
+
+test('readPersonCells: bare mxCell vertex gets first label line, whole text as tooltip, defaults x/y', async () => {
+  const out = readPersonCells(
+    file('<mxCell id="b1" value="&lt;b&gt;Box&lt;/b&gt;&lt;br&gt;line 2" vertex="1" parent="1"><mxGeometry width="30" height="20" as="geometry"/></mxCell>'),
+  )
+  expect(out.edges).toEqual([])
+  expect(out.nodes.length).toBe(1)
+  const n = must(out.nodes[0], 'node')
+  expect(n.id).toBe('b1')
+  expect(n.kind).toBe('person')
+  expect([n.x, n.y, n.w, n.h]).toEqual([0, 0, 30, 20])
+  expect(n.label).toBe('Box')
+  expect(n.tooltip.includes('Box')).toBe(true)
+  expect(n.tooltip.includes('line 2')).toBe(true)
+  expect(n.tooltip.includes('<')).toBe(false)
+  expect(n.link).toBe(undefined)
+})
+
+test('readPersonCells: UserObject / object wrapper supplies label, tooltip and link', async () => {
+  const inner = `<mxCell vertex="1" parent="1">${G(3, 4, 50, 25)}</mxCell>`
+  const out = readPersonCells(
+    file(
+      `<UserObject label="Wrapped&lt;br&gt;more" tooltip="my tip" link="https://x.test/a?b=1&amp;c=2" id="u1">${inner}</UserObject>` +
+        `<object label="Obj" id="o1">${inner}</object>`,
+    ),
+  )
+  expect(out.nodes.map((n) => n.id)).toEqual(['u1', 'o1'])
+  const u = must(out.nodes[0], 'u1')
+  expect(u.label).toBe('Wrapped')
+  expect(u.tooltip).toBe('my tip')
+  expect(u.link).toBe('https://x.test/a?b=1&c=2')
+  expect([u.x, u.y, u.w, u.h]).toEqual([3, 4, 50, 25])
+  const o = must(out.nodes[1], 'o1')
+  expect(o.label).toBe('Obj')
+  expect(o.tooltip).toBe('Obj')
+  expect(o.link).toBe(undefined)
+})
+
+test('readPersonCells: skips cc- cells, 0 and 1, and vertices with missing or zero size', async () => {
+  const out = readPersonCells(
+    file(
+      V('cc-mine', G(0, 0, 10, 10), 'parent="1"') +
+        V('nosize', '<mxGeometry x="1" y="1" as="geometry"/>', 'parent="1"') +
+        V('nogeo', '', 'parent="1"') +
+        V('zerow', G(0, 0, 0, 10), 'parent="1"') +
+        V('zeroh', G(0, 0, 10, 0), 'parent="1"') +
+        V('ok', G(1, 1, 10, 10), 'parent="1"'),
+    ),
+  )
+  expect(out.nodes.map((n) => n.id)).toEqual(['ok'])
+})
+
+test('readPersonCells: absolute position through groups, two deep, parent none counts as root', async () => {
+  const out = readPersonCells(
+    file(
+      V('g1', G(100, 200, 300, 300), 'parent="1"') +
+        V('g2', G(10, 20, 100, 100), 'parent="g1"') +
+        V('leaf', G(1, 2, 5, 5), 'parent="g2"') +
+        V('noparent', G(7, 8, 5, 5)),
+    ),
+  )
+  const by = new Map(out.nodes.map((n) => [n.id, n]))
+  expect([must(by.get('g1'), 'g1').x, must(by.get('g1'), 'g1').y]).toEqual([100, 200])
+  expect([must(by.get('g2'), 'g2').x, must(by.get('g2'), 'g2').y]).toEqual([110, 220])
+  expect([must(by.get('leaf'), 'leaf').x, must(by.get('leaf'), 'leaf').y]).toEqual([111, 222])
+  expect([must(by.get('noparent'), 'noparent').x, must(by.get('noparent'), 'noparent').y]).toEqual([7, 8])
+})
+
+test('readPersonCells: a child of a cc- cell or an unknown parent is skipped', async () => {
+  const out = readPersonCells(
+    file(
+      V('cc-box', G(0, 0, 50, 50), 'parent="1"') +
+        V('under-cc', G(1, 1, 5, 5), 'parent="cc-box"') +
+        V('orphan', G(1, 1, 5, 5), 'parent="nope"') +
+        V('fine', G(1, 1, 5, 5), 'parent="1"'),
+    ),
+  )
+  expect(out.nodes.map((n) => n.id)).toEqual(['fine'])
+})
+
+test('readPersonCells: a parent cycle terminates and never throws', async () => {
+  const out = readPersonCells(
+    file(V('a', G(1, 1, 5, 5), 'parent="b"') + V('b', G(2, 2, 5, 5), 'parent="a"') + V('self', G(3, 3, 5, 5), 'parent="self"') + V('ok', G(4, 4, 5, 5), 'parent="1"')),
+  )
+  expect(out.nodes.some((n) => n.id === 'ok')).toBe(true)
+})
+
+test('readPersonCells: edges need both ends; nodes come first in document order, then edges', async () => {
+  const out = readPersonCells(
+    file(
+      '<mxCell id="e1" edge="1" source="n2" target="n1" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>' +
+        V('n2', G(0, 0, 5, 5), 'parent="1"') +
+        '<mxCell id="e-nosrc" edge="1" target="n1" parent="1"/>' +
+        '<mxCell id="e-notgt" edge="1" source="n1" parent="1"/>' +
+        V('n1', G(0, 0, 5, 5), 'parent="1"'),
+    ),
+  )
+  expect(out.nodes.map((n) => n.id)).toEqual(['n2', 'n1'])
+  expect(out.edges).toEqual([{ id: 'e1', from: 'n2', to: 'n1' }])
+})
+
+test('readPersonCells: reads a compressed cc-map page', async () => {
+  const out = readPersonCells(`<mxfile><diagram id="cc-map" name="p">${PACKED}</diagram></mxfile>`)
+  expect(out.edges).toEqual([])
+  expect(out.nodes.length).toBe(1)
+  const n = must(out.nodes[0], 'zz')
+  expect(n.id).toBe('zz')
+  expect(n.label).toBe('Packed')
+  expect([n.x, n.y, n.w, n.h]).toEqual([5, 6, 70, 30])
+})
+
+test('readPersonCells: reads only the cc-map page', async () => {
+  const other = page('other', model(V('elsewhere', G(0, 0, 5, 5), 'parent="1"')))
+  const mine = page('cc-map', model(V('here', G(0, 0, 5, 5), 'parent="1"')))
+  expect(readPersonCells(`<mxfile>${other}${mine}</mxfile>`).nodes.map((n) => n.id)).toEqual(['here'])
+  expect(readPersonCells(`<mxfile>${other}</mxfile>`)).toEqual({ nodes: [], edges: [] })
+})
+
+test('readPersonCells: empty, not xml, no cc-map page and undecodable page give nothing and never throw', async () => {
+  const empty = { nodes: [], edges: [] }
+  expect(readPersonCells('')).toEqual(empty)
+  expect(readPersonCells('not xml')).toEqual(empty)
+  expect(readPersonCells('<mxfile></mxfile>')).toEqual(empty)
+  expect(readPersonCells(`<mxfile>${page('cc-map', 'not base64 !!!')}</mxfile>`)).toEqual(empty)
+  expect(readPersonCells(`<mxfile>${page('cc-map', SHORT)}</mxfile>`)).toEqual(empty)
+  expect(readPersonCells('<mxfile><diagram id="cc-map"><mxGraphModel><root><mxCell id="x" vertex="1"')).toEqual(empty)
+})
+
+test('readPersonCells: a person cell kept by buildDrawio reads back the same', async () => {
+  const existing = file(
+    V('mine1', G(1, 2, 3, 4), 'parent="1"') + '<mxCell id="pe" edge="1" source="mine1" target="mine1" parent="1"/>',
+  )
+  const before = readPersonCells(existing)
+  expect(before.nodes.map((n) => n.id)).toEqual(['mine1'])
+  const after = readPersonCells(buildDrawio(BASE, { pageName: 'n', existing }))
+  expect(after).toEqual(before)
+  expect(after.nodes.some((n) => n.id.startsWith('cc-'))).toBe(false)
 })
