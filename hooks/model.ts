@@ -1,0 +1,249 @@
+import type { MapAction, MapAgent, MapSession, MapTask, SessionMap } from '../types'
+
+// Pure functions over the map: no clock, no `$`, no I/O. Every change returns a new object.
+
+const TASK_CAP = 100
+const AGENT_CAP = 200
+const GOAL_MAX = 140
+const SUMMARY_MAX = 80
+
+export function emptyMap(): SessionMap {
+  return {
+    v: 1,
+    session: { id: '', name: '', cwd: '', startedAt: 0, goal: '', goalSource: 'none', note: '', busy: false, toolCount: 0 },
+    tasks: [],
+    agents: [],
+    updatedAt: 0,
+  }
+}
+
+function collapse(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function clip(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max - 1) + '…' : text
+}
+
+export function goalFromPrompt(text: string): string {
+  const line = text.split('\n').map(collapse).find((l) => l !== '')
+  if (line === undefined) return ''
+  return clip(line, GOAL_MAX)
+}
+
+function field(input: Record<string, unknown>, key: string): string | undefined {
+  const value = input[key]
+  if (typeof value !== 'string') return undefined
+  const cleaned = collapse(value)
+  return cleaned === '' ? undefined : cleaned
+}
+
+function basename(path: string): string | undefined {
+  const name = path.split('/').pop()
+  return name === undefined || name === '' ? undefined : name
+}
+
+function hostname(url: string): string | undefined {
+  try {
+    return new URL(url).hostname || undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function toolSummary(tool: string, input: Record<string, unknown>): string {
+  const summary = summarize(tool, input)
+  return clip(summary ?? tool, SUMMARY_MAX)
+}
+
+function summarize(tool: string, input: Record<string, unknown>): string | undefined {
+  switch (tool) {
+    case 'Bash': {
+      const raw = input['command']
+      if (typeof raw !== 'string') return undefined
+      const line = raw.split('\n').map(collapse).find((l) => l !== '')
+      return line === undefined ? undefined : `Bash: ${line}`
+    }
+    case 'Read':
+    case 'Edit':
+    case 'Write':
+    case 'NotebookEdit': {
+      const path = field(input, 'file_path') ?? field(input, 'notebook_path')
+      const name = path === undefined ? undefined : basename(path)
+      return name === undefined ? undefined : `${tool}: ${name}`
+    }
+    case 'Grep':
+    case 'Glob': {
+      const pattern = field(input, 'pattern')
+      return pattern === undefined ? undefined : `${tool}: ${pattern}`
+    }
+    case 'Agent': {
+      const description = field(input, 'description')
+      return description === undefined ? undefined : `Agent: ${description}`
+    }
+    case 'WebFetch': {
+      const url = field(input, 'url')
+      const host = url === undefined ? undefined : hostname(url)
+      return host === undefined ? undefined : `WebFetch: ${host}`
+    }
+    case 'WebSearch': {
+      const query = field(input, 'query')
+      return query === undefined ? undefined : `WebSearch: ${query}`
+    }
+    default: {
+      if (!tool.startsWith('mcp__')) return undefined
+      const rest = tool.slice('mcp__'.length)
+      const cut = rest.indexOf('__')
+      if (cut <= 0 || cut + 2 >= rest.length) return undefined
+      return `${rest.slice(0, cut)}: ${rest.slice(cut + 2)}`
+    }
+  }
+}
+
+// Drop the oldest completed task first, then the oldest of any kind, until the cap holds.
+function capTasks(tasks: MapTask[]): MapTask[] {
+  let out = tasks
+  while (out.length > TASK_CAP) {
+    let i = out.findIndex((t) => t.status === 'completed')
+    if (i === -1) i = 0
+    out = out.filter((_, j) => j !== i)
+  }
+  return out
+}
+
+// Drop the oldest ended agent first, then the oldest of any kind, until the cap holds.
+function capAgents(agents: MapAgent[]): MapAgent[] {
+  let out = agents
+  while (out.length > AGENT_CAP) {
+    let i = out.findIndex((a) => a.status !== 'running')
+    if (i === -1) i = 0
+    out = out.filter((_, j) => j !== i)
+  }
+  return out
+}
+
+export function reduce(map: SessionMap, action: MapAction): SessionMap {
+  switch (action.type) {
+    case 'session': {
+      const session: MapSession = {
+        ...map.session,
+        id: action.id,
+        name: action.name,
+        cwd: action.cwd,
+        startedAt: map.session.startedAt === 0 ? action.at : map.session.startedAt,
+      }
+      if (action.repoUrl !== undefined) session.repoUrl = action.repoUrl
+      return { ...map, session }
+    }
+
+    case 'rename':
+      return { ...map, session: { ...map.session, name: action.name } }
+
+    case 'prompt': {
+      if (map.session.goalSource !== 'none') return map
+      const goal = goalFromPrompt(action.text)
+      if (goal === '') return map
+      return { ...map, session: { ...map.session, goal, goalSource: 'prompt' } }
+    }
+
+    case 'goal': {
+      const text = action.text.trim()
+      const session: MapSession =
+        text === ''
+          ? { ...map.session, goal: '', goalSource: 'none' }
+          : { ...map.session, goal: text, goalSource: 'user' }
+      return { ...map, session }
+    }
+
+    case 'note':
+      return { ...map, session: { ...map.session, note: action.text.trim() } }
+
+    case 'busy':
+      return { ...map, session: { ...map.session, busy: action.busy } }
+
+    case 'tool': {
+      if (action.agentId !== undefined) {
+        const agentId = action.agentId
+        if (!map.agents.some((a) => a.id === agentId)) return map
+        const agents = map.agents.map((a) =>
+          a.id === agentId ? { ...a, lastTool: action.summary, toolCount: a.toolCount + 1 } : a,
+        )
+        return { ...map, agents }
+      }
+      return {
+        ...map,
+        session: { ...map.session, lastTool: action.summary, toolCount: map.session.toolCount + 1 },
+      }
+    }
+
+    case 'task.create': {
+      if (map.tasks.some((t) => t.id === action.id)) return map
+      const task: MapTask = { id: action.id, subject: action.subject, status: 'pending' }
+      return { ...map, tasks: capTasks([...map.tasks, task]) }
+    }
+
+    case 'task.update': {
+      if (!map.tasks.some((t) => t.id === action.id)) return map
+      if (action.status === 'deleted') {
+        return { ...map, tasks: map.tasks.filter((t) => t.id !== action.id) }
+      }
+      const status = action.status
+      const subject = action.subject
+      const tasks = map.tasks.map((t) => {
+        if (t.id !== action.id) return t
+        const next: MapTask = { ...t }
+        if (status !== undefined) next.status = status
+        if (subject !== undefined) next.subject = subject
+        return next
+      })
+      return { ...map, tasks }
+    }
+
+    case 'todos': {
+      const tasks: MapTask[] = action.todos.map((t, i) => ({
+        id: 'todo-' + (i + 1),
+        subject: t.content,
+        status: t.status,
+      }))
+      return { ...map, tasks }
+    }
+
+    case 'agent.start': {
+      const known = map.agents.some((a) => a.id === action.id)
+      if (known) {
+        const agents = map.agents.map((a) => {
+          if (a.id !== action.id) return a
+          const next: MapAgent = { ...a, status: 'running' }
+          delete next.endedAt
+          return next
+        })
+        return { ...map, agents }
+      }
+      const agent: MapAgent = {
+        id: action.id,
+        type: action.agentType,
+        description: action.description,
+        status: 'running',
+        startedAt: action.at,
+        toolCount: 0,
+      }
+      if (action.parentId !== undefined) agent.parentId = action.parentId
+      return { ...map, agents: capAgents([...map.agents, agent]) }
+    }
+
+    case 'agent.end': {
+      const current = map.agents.find((a) => a.id === action.id)
+      if (current === undefined) return map
+      if (current.status === 'running') {
+        const ended: MapAgent = { ...current, status: action.status, endedAt: action.at }
+        if (action.transcriptPath !== undefined) ended.transcriptPath = action.transcriptPath
+        return { ...map, agents: map.agents.map((a) => (a.id === action.id ? ended : a)) }
+      }
+      if (current.transcriptPath === undefined && action.transcriptPath !== undefined) {
+        const withPath: MapAgent = { ...current, transcriptPath: action.transcriptPath }
+        return { ...map, agents: map.agents.map((a) => (a.id === action.id ? withPath : a)) }
+      }
+      return map
+    }
+  }
+}

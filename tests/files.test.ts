@@ -1,0 +1,292 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
+import { buildDrawio, readUserCells } from '../hooks/drawio'
+import { childElements } from '../hooks/xml'
+
+const HOME = '/home/t'
+const SID = 'abcd1234-0000-4000-8000-000000000001'
+const DIR = `${HOME}/Documents/claude-maps/proj`
+const MACHINE = `${HOME}/Documents/claude-maps/machine.drawio`
+const STATE = `${HOME}/.claude/session-map/state/${SID}.json`
+const PLACEHOLDER = '(no goal yet: /map goal <text>)'
+const T0 = new Date(2026, 11, 11, 12, 0, 0).getTime()
+const STAMP = '2026-12-11'
+
+function record(id: string, name: string, cwd: string): string {
+  return JSON.stringify({ sessionId: id, name, status: 'busy', entrypoint: 'cli', cwd })
+}
+
+type Files = Map<string, { text: string; version: number }>
+type Engine = Parameters<TestBody>[0]
+type On = Parameters<TestBody>[1]
+
+const ORIGIN = { kind: 'composer' } as const
+const PRESENTATION = { isFullscreen: false, columns: 80 } as const
+const submit = (text: string) => ({ text, wait: false, origin: ORIGIN })
+const run = (command: string, args: string) => ({ command, args, origin: ORIGIN, presentation: PRESENTATION })
+
+// Set by a test: runs inside the fs write for `path` before the version check, once.
+type WriteHook = { path: string; run: () => void }
+
+// Everything below the plugin: an in-memory fs, the session, and the engine's answers.
+function world(on: On, files: Files) {
+  const versions = { next: 1 }
+  const hook: { current: WriteHook | null } = { current: null }
+  const put = (path: string, text: string): void => {
+    files.set(path, { text, version: versions.next++ })
+  }
+  const clock = mock.clock(on, { now: T0 })
+  mock.env(on, { HOME })
+  mock.store(on)
+  const session = mock.session(on)
+  on('fs.read', (_, e) => {
+    const f = files.get(e.path)
+    if (!f) throw new Error(`ENOENT ${e.path}`)
+    return { value: f.text }
+  })
+  on('fs.write', (_, e) => {
+    const h = hook.current
+    if (h && h.path === e.path) {
+      hook.current = null
+      h.run()
+    }
+    const have = files.get(e.path)?.version ?? 0
+    if (e.ifVersion !== undefined && e.ifVersion !== have) return { value: { isSet: false, version: have } }
+    put(e.path, e.text)
+    return { value: { isSet: true, version: files.get(e.path)?.version ?? 0 } }
+  })
+  on('fs.remove', (_, e) => {
+    files.delete(e.path)
+    return { value: undefined }
+  })
+  on('fs.exists', (_, e) => ({ value: files.has(e.path) }))
+  on('fs.stat', (_, e) => {
+    const f = files.get(e.path)
+    if (!f) throw new Error(`ENOENT ${e.path}`)
+    return { value: { kind: 'file', size: f.text.length, mtimeMs: f.version, isLink: false, version: f.version } }
+  })
+  on('fs.list', (_, e) => {
+    const prefix = e.path.replace(/\/+$/, '') + '/'
+    const names = new Set<string>()
+    for (const p of files.keys()) {
+      if (p.startsWith(prefix)) names.add(p.slice(prefix.length).split('/')[0] as string)
+    }
+    if (names.size === 0) throw new Error(`ENOENT ${e.path}`)
+    return {
+      value: [...names].map((name) => ({
+        name,
+        kind: files.has(prefix + name) ? ('file' as const) : ('dir' as const),
+        size: 0,
+        mtimeMs: 0,
+        isLink: false,
+      })),
+    }
+  })
+  on('session.id', () => ({ value: SID }))
+  on('session.repo', () => ({ value: null }))
+  on('command.register', () => ({ value: { command: 'map' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.end', (_, e) => ({ sessionId: SID }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('turn.start', () => ({ turnId: 't1' }))
+  on('tool.call', () => ({ result: {} }))
+  return { clock, session, put, hook }
+}
+
+function seedSessions(files: Files, put: (p: string, t: string) => void, extra: [string, string, string][] = []): void {
+  put(`${HOME}/.claude/sessions/1.json`, record(SID, 'Map work', `${HOME}/proj`))
+  extra.forEach(([id, name, cwd], i) => put(`${HOME}/.claude/sessions/${i + 2}.json`, record(id, name, cwd)))
+  void files
+}
+
+const EXPECTED_FILE = `${DIR}/${STAMP}-map-work-abcd1234.drawio`
+
+// Starts the session and submits the first prompt; one 2 s tick then writes the file.
+async function boot($: Engine, w: ReturnType<typeof world>, files: Files): Promise<string> {
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await $.prompt.submit(submit('Ship the map'))
+  await w.clock.advance(2000)
+  return EXPECTED_FILE
+}
+
+// A person's edit: change the cc-user-goal label, bump the version.
+function editGoal(files: Files, path: string, label: string): void {
+  const f = files.get(path)
+  if (!f) throw new Error('no file to edit')
+  const cells = childElements(f.text, 'mxfile')
+  void cells
+  const re = /(<(?:mxCell|object|UserObject)\b[^>]*\bid="cc-user-goal"[^>]*?\b(?:value|label)=")([^"]*)(")/
+  if (!re.test(f.text)) throw new Error('goal cell not found in file')
+  const text = f.text.replace(re, (_m, a, _b, c) => `${a}${label}${c}`)
+  files.set(path, { text, version: f.version + 1000 })
+}
+
+function fileAt(files: Files, path: string): { text: string; version: number } {
+  const f = files.get(path)
+  if (!f) throw new Error(`no file at ${path}`)
+  return f
+}
+
+function mapFileNames(files: Files): string[] {
+  return [...files.keys()].filter((p) => p.startsWith(DIR + '/'))
+}
+
+test('the first prompt writes the map file and the state file within one tick', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  expect(mapFileNames(files)).toEqual([path])
+  const text = fileAt(files, path).text
+  expect(text).toContain('compressed="false"')
+  const cells = readUserCells(text)
+  expect(cells.ok).toBe(true)
+  expect(cells.goal).toBe('Ship the map')
+
+  const state = JSON.parse(fileAt(files, STATE).text)
+  expect(state.v).toBe(1)
+  expect(state.mapFile).toBe(path)
+  expect(state.map.session.id).toBe(SID)
+})
+
+test('an existing file ending -abcd1234.drawio is the one used', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const old = `${DIR}/2020-01-01-old-name-abcd1234.drawio`
+  w.put(old, buildDrawio({ width: 100, height: 100, nodes: [], edges: [] }, { pageName: 'x' }))
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await $.prompt.submit(submit('Ship the map'))
+  await w.clock.advance(2000)
+
+  expect(mapFileNames(files)).toEqual([old])
+  expect(readUserCells(fileAt(files, old).text).goal).toBe('Ship the map')
+})
+
+test("a person's edit of the goal is taken in within one poll", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  editGoal(files, path, 'New goal')
+  await w.clock.advance(5000)
+
+  const goalAnswer = await $.command.run(run('map', 'goal'))
+  expect(goalAnswer.text).toContain('New goal')
+  expect(w.session.appended().filter((r) => JSON.stringify(r.message).includes('New goal'))).toHaveLength(1)
+
+  // Visible on the next write.
+  await $.prompt.submit(submit('another'))
+  await w.clock.advance(2000)
+  expect(readUserCells(fileAt(files, path).text).goal).toBe('New goal')
+})
+
+test('a goal label equal to the placeholder counts as an empty goal', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  editGoal(files, path, '(no goal yet: /map goal &amp;lt;text&amp;gt;)')
+  await w.clock.advance(5000)
+
+  const goalAnswer = await $.command.run(run('map', 'goal'))
+  expect(goalAnswer.text).toBe('Goal: (none)')
+})
+
+test("a person's own cell and an extra page survive the next rewrite", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  const f = fileAt(files, path)
+  const mine = '<mxCell id="mine1" value="my own" vertex="1" parent="1"><mxGeometry x="5" y="5" width="40" height="20" as="geometry"/></mxCell>'
+  const withCell = f.text.replace(/(<\/root>)/, `${mine}$1`)
+  expect(withCell).not.toBe(f.text)
+  const page2 = '<diagram id="page-2" name="Mine"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram>'
+  const text = withCell.replace('</mxfile>', `${page2}</mxfile>`)
+  files.set(path, { text, version: f.version + 1000 })
+
+  await w.clock.advance(5000)
+  await $.prompt.submit(submit('trigger a rewrite'))
+  await w.clock.advance(2000)
+
+  const after = fileAt(files, path).text
+  expect(after).toContain('id="mine1"')
+  expect(after).toContain('my own')
+  expect(after).toContain('id="page-2"')
+  expect(after).toContain('name="Mine"')
+})
+
+test('an edit made between two saves is never overwritten', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  editGoal(files, path, 'Edited between saves')
+  // A change lands before the 5 s poll; the next 2 s save must absorb the edit first.
+  await $.prompt.submit(submit('second prompt'))
+  await w.clock.advance(2000)
+
+  expect(readUserCells(fileAt(files, path).text).goal).toBe('Edited between saves')
+  await w.clock.advance(5000)
+  expect(readUserCells(fileAt(files, path).text).goal).toBe('Edited between saves')
+})
+
+test("a person's save between the mod's stat and its write makes the write miss; the next tick absorbs the edit and writes again", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+  const generated = (text: string): string[] => [...text.matchAll(/\bid="(cc-(?!user-)[^"]*)"/g)].map((m) => m[1] as string)
+  const before = generated(fileAt(files, path).text)
+  expect(before.length).toBeGreaterThan(0)
+
+  // The person saves after the mod took the version and before its write lands.
+  w.hook.current = { path, run: () => editGoal(files, path, 'Saved mid-flush') }
+  await $.turn.start({ text: 'x', turnId: 't1' })
+  await w.clock.advance(2000)
+
+  // The write missed: the file is exactly the person's save, the mod wrote nothing over it.
+  expect(w.hook.current).toBeNull()
+  const mine = fileAt(files, path)
+  expect(readUserCells(mine.text).goal).toBe('Saved mid-flush')
+
+  await w.clock.advance(2000)
+
+  const after = fileAt(files, path)
+  // The mod wrote again: a new version and a text of its own.
+  expect(after.version).not.toBe(mine.version)
+  expect(after.text).not.toBe(mine.text)
+  expect(readUserCells(after.text).goal).toBe('Saved mid-flush')
+  for (const id of before) expect(generated(after.text)).toContain(id)
+})
+
+test('the machine map has a column for every live session record', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const other = '99999999-0000-4000-8000-000000000002'
+  seedSessions(files, w.put, [[other, 'Other work', `${HOME}/elsewhere`]])
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await $.prompt.submit(submit('Ship the map'))
+  await w.clock.advance(5000)
+
+  expect(files.has(MACHINE)).toBe(true)
+  const text = fileAt(files, MACHINE).text
+  expect(text).toContain('compressed="false"')
+  expect(text).toContain('Map work')
+  expect(text).toContain('Other work')
+  // The record with no state file shows a 'no map' node.
+  expect(text.toLowerCase()).toContain('no map')
+})
+
+test('session.end other than clear removes the state file', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  await boot($, w, files)
+  expect(files.has(STATE)).toBe(true)
+
+  await $.session.end({ reason: 'other', sessionId: SID, resume: { id: SID } })
+  expect(files.has(STATE)).toBe(false)
+})

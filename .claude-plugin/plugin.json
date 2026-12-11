@@ -1,0 +1,6 @@
+{
+  "name": "session-map",
+  "version": "0.1.0",
+  "description": "A live map of the session's goal, plan and subagents, in a pane and a draw.io file",
+  "types": "./types/index.d.ts"
+}

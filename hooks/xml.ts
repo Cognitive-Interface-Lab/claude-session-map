@@ -1,0 +1,208 @@
+import { inflateRaw } from './inflate';
+
+export type XmlElement = { name: string; attrs: Record<string, string>; raw: string; inner: string; start: number; end: number };
+
+const ESCAPES = new Map<string, string>([
+  ['&', '&amp;'],
+  ['<', '&lt;'],
+  ['>', '&gt;'],
+  ['"', '&quot;'],
+  ["'", '&#39;'],
+  ['\n', '&#10;'],
+  ['\t', '&#9;'],
+  ['\r', ''],
+]);
+
+const NAMED_ENTITIES = new Map<string, string>([
+  ['amp', '&'],
+  ['lt', '<'],
+  ['gt', '>'],
+  ['quot', '"'],
+  ['apos', "'"],
+  ['nbsp', ' '],
+]);
+
+/** & < > " → entities, ' → &#39;, newline → &#10;, tab → &#9;, CR dropped. For attribute values. */
+export function escapeAttr(s: string): string {
+  return s.replace(/[&<>"'\n\t\r]/g, (ch) => ESCAPES.get(ch) ?? ch);
+}
+
+/** Named entities amp lt gt quot apos nbsp, and numeric &#NN; / &#xHH; (unknown entities left as they are). */
+export function decodeEntities(s: string): string {
+  return s.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z]+);/g, (whole: string, body: string) => {
+    if (body.startsWith('#')) {
+      const hex = body[1] === 'x' || body[1] === 'X';
+      const code = hex ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    }
+    return NAMED_ENTITIES.get(body) ?? whole;
+  });
+}
+
+/** HTML label → plain text: <br>, </div>, </p> and </li> become newlines; other tags dropped; entities decoded; nbsp → space; trailing spaces per line trimmed; 3+ newlines → 2; trimmed. */
+export function stripHtml(s: string): string {
+  const withBreaks = s
+    .replace(/<br\b[^>]*>/gi, '\n')
+    .replace(/<\/(div|p|li)\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '');
+  return decodeEntities(withBreaks)
+    .replace(/\r\n?/g, '\n')
+    .replace(/ /g, ' ')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+// ---- tokenizer (internal) -------------------------------------------------
+
+type Tag = {
+  kind: 'start' | 'end';
+  name: string;
+  attrs: Record<string, string>;
+  selfClosing: boolean;
+  start: number;
+  end: number;
+};
+
+const NAME_CHAR = /[A-Za-z0-9_:.-]/;
+const WS_CHAR = /[ \t\r\n]/;
+
+function readName(xml: string, pos: number): { name: string; after: number } {
+  let j = pos;
+  while (j < xml.length && NAME_CHAR.test(xml.charAt(j))) j++;
+  return { name: xml.slice(pos, j), after: j };
+}
+
+function skipWs(xml: string, pos: number): number {
+  let j = pos;
+  while (j < xml.length && WS_CHAR.test(xml.charAt(j))) j++;
+  return j;
+}
+
+/** Index just past `marker`, searching from `from`. Throws when the marker never closes. */
+function skipPast(xml: string, marker: string, from: number): number {
+  const k = xml.indexOf(marker, from);
+  if (k < 0) throw new Error('unterminated markup');
+  return k + marker.length;
+}
+
+/** Parses the start or end tag beginning at `at` (which holds '<'). Throws on malformed input. */
+function parseTag(xml: string, at: number): Tag {
+  let j = at + 1;
+  const isEnd = xml.charAt(j) === '/';
+  if (isEnd) j++;
+  const nameRead = readName(xml, j);
+  if (!nameRead.name) throw new Error('bad tag name');
+  j = nameRead.after;
+
+  if (isEnd) {
+    j = skipWs(xml, j);
+    if (xml.charAt(j) !== '>') throw new Error('bad end tag');
+    return { kind: 'end', name: nameRead.name, attrs: {}, selfClosing: false, start: at, end: j + 1 };
+  }
+
+  const attrs: Record<string, string> = {};
+  for (;;) {
+    j = skipWs(xml, j);
+    const c = xml.charAt(j);
+    if (c === '') throw new Error('unterminated start tag');
+    if (c === '>') return { kind: 'start', name: nameRead.name, attrs, selfClosing: false, start: at, end: j + 1 };
+    if (c === '/') {
+      if (xml.charAt(j + 1) !== '>') throw new Error('bad self-closing tag');
+      return { kind: 'start', name: nameRead.name, attrs, selfClosing: true, start: at, end: j + 2 };
+    }
+    const attrName = readName(xml, j);
+    if (!attrName.name) throw new Error('bad attribute');
+    j = skipWs(xml, attrName.after);
+    if (xml.charAt(j) === '=') {
+      j = skipWs(xml, j + 1);
+      const quote = xml.charAt(j);
+      if (quote !== '"' && quote !== "'") throw new Error('unquoted attribute value');
+      const close = xml.indexOf(quote, j + 1);
+      if (close < 0) throw new Error('unterminated attribute value');
+      attrs[attrName.name] = decodeEntities(xml.slice(j + 1, close));
+      j = close + 1;
+    } else {
+      attrs[attrName.name] = '';
+    }
+  }
+}
+
+/** Next real start or end tag at or after `pos`, skipping comments, <?...?>, CDATA and declarations. */
+function nextTag(xml: string, pos: number): Tag | null {
+  let i = pos;
+  for (;;) {
+    const lt = xml.indexOf('<', i);
+    if (lt < 0) return null;
+    if (xml.startsWith('<!--', lt)) i = skipPast(xml, '-->', lt + 4);
+    else if (xml.startsWith('<![CDATA[', lt)) i = skipPast(xml, ']]>', lt + 9);
+    else if (xml.startsWith('<?', lt)) i = skipPast(xml, '?>', lt + 2);
+    else if (xml.startsWith('<!', lt)) i = skipPast(xml, '>', lt + 2);
+    else return parseTag(xml, lt);
+  }
+}
+
+// ---- public API -----------------------------------------------------------
+
+/** The elements directly inside the first element named parentTag in xml (one level down only). Each element's raw text spans its start tag to its matching end tag, or is the self-closing tag. Skips comments, <?...?> and CDATA; nested same-name tags are matched correctly; attributes are parsed with double or single quotes and decoded with decodeEntities. inner is the text between the start and end tag ('' when self-closing). start/end are offsets into xml (end exclusive). Returns [] when parentTag is not found or the xml is malformed (never throws). */
+export function childElements(xml: string, parentTag: string): XmlElement[] {
+  try {
+    let tag = nextTag(xml, 0);
+    while (tag && !(tag.kind === 'start' && tag.name === parentTag)) tag = nextTag(xml, tag.end);
+    if (!tag || tag.selfClosing) return [];
+
+    const out: XmlElement[] = [];
+    const open: Tag[] = [];
+    let pos = tag.end;
+    for (;;) {
+      const t = nextTag(xml, pos);
+      if (!t) return [];
+      pos = t.end;
+
+      if (t.kind === 'start') {
+        if (t.selfClosing) {
+          if (open.length === 0) {
+            out.push({ name: t.name, attrs: t.attrs, raw: xml.slice(t.start, t.end), inner: '', start: t.start, end: t.end });
+          }
+        } else {
+          open.push(t);
+        }
+        continue;
+      }
+
+      const top = open.pop();
+      if (!top) return t.name === parentTag ? out : [];
+      if (t.name !== top.name) return [];
+      if (open.length === 0) {
+        out.push({
+          name: top.name,
+          attrs: top.attrs,
+          raw: xml.slice(top.start, t.end),
+          inner: xml.slice(top.end, t.start),
+          start: top.start,
+          end: t.end,
+        });
+      }
+    }
+  } catch {
+    return [];
+  }
+}
+
+/** The mxGraphModel XML of one <diagram> element: its child <mxGraphModel> element's raw text when present; otherwise the inner text treated as compressed (trim, atob, inflateRaw, TextDecoder utf-8, decodeURIComponent). null when neither works (never throws). */
+export function diagramModel(diagram: XmlElement): string | null {
+  const model = childElements(diagram.raw, 'diagram').find((el) => el.name === 'mxGraphModel');
+  if (model) return model.raw;
+
+  try {
+    const text = diagram.inner.trim();
+    if (!text) return null;
+    const binary = atob(text);
+    const bytes = new Uint8Array(binary.length);
+    for (let k = 0; k < binary.length; k++) bytes[k] = binary.charCodeAt(k);
+    const xml = decodeURIComponent(new TextDecoder('utf-8').decode(inflateRaw(bytes)));
+    return xml.trimStart().startsWith('<mxGraphModel') ? xml : null;
+  } catch {
+    return null;
+  }
+}
