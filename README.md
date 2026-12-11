@@ -59,10 +59,11 @@ tsc -p ~/.claude/mods/session-map     # extends .claude-plugin/types/tsconfig.js
 - **Uncompressed XML.** The file is written with `compressed="false"`, which draw.io honours on save. A compressed page is still read, through a small built-in inflate, since the runtime has no `DecompressionStream`.
 - **Writes are batched** every 2 s and skipped when nothing changed. The file is polled every 5 s for your edits.
 - **Your save always wins.** Each write names the file version the mod last read (`$.fs.write` `ifVersion`); if draw.io saved in between, the write is dropped, your save is read on the next tick and the map is written again around it.
+- **Resuming picks the map back up.** A session finds its file again by its id (the file name ends in the id's first 8 characters), so `claude -c` / `--resume` reuses it and reads the Goal and Note back in, without adding a row to the conversation. `/clear` starts the map over.
 - **Only real sessions write.** A session writes maps when it starts interactive or its record in `~/.claude/sessions/` says entrypoint `cli` or `claude-desktop`. The record's `kind` cannot tell: a `claude -p` run's record says `kind: interactive`, `entrypoint: sdk-cli` (seen 2026-12-11).
 - **Text is redacted first.** Prompts, tool summaries, agent tasks and reports pass through `$.session.redact` before they reach the pane or a file, since the files sit in `~/Documents`.
 - **No `classic.SubagentStop`.** The engine's built-in security plugin takes `classic.*` events first and never passes that one on to mods; listening for it only printed a "hook was skipped" line in the transcript (seen 2026-12-11).
-- **Notes reach the session** as a row in the conversation (`$.session.append`), read on its next turn; a note to a running subagent goes through `$.session.send`.
+- **Notes reach the session** as a row in the conversation (`$.session.append`), read on its next turn; a note to a running subagent goes through `$.session.send`. A row from an edit of the file reads "The session map's goal/note now reads: …", not as the person's words: anything that can write the file can change those cells.
 - **Opening draw.io** runs `setsid -f drawio <file>`, so the window outlives the session.
 
 ## Limits

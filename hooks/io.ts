@@ -132,11 +132,15 @@ export async function sessionRecords($: EngineInterface, paths: Paths): Promise<
   return records
 }
 
-/** Every live session, with its map when it runs this mod (state written by writeState). */
+// A `-p` run's record says kind 'interactive', entrypoint 'sdk-cli' (seen 2026-12-11), so the entrypoint is what tells a real session.
+export const ACTIVE_ENTRYPOINTS: ReadonlySet<string> = new Set(['cli', 'claude-desktop'])
+
+/** Every live session, with its map when it runs this mod (state written by writeState). Only ACTIVE_ENTRYPOINTS records. */
 export async function readPeers($: EngineInterface, paths: Paths): Promise<PeerSession[]> {
   const records = await sessionRecords($, paths)
   const peers: PeerSession[] = []
   for (const rec of records) {
+    if (!ACTIVE_ENTRYPOINTS.has(rec.entrypoint)) continue
     const peer: PeerSession = { ...rec }
     const raw = await readText($, `${paths.stateDir}/${rec.sessionId}.json`)
     if (raw !== null) {

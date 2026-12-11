@@ -115,12 +115,16 @@ async function boot($: Engine, w: ReturnType<typeof world>, files: Files): Promi
 
 // A person's edit: change the cc-user-goal label, bump the version.
 function editGoal(files: Files, path: string, label: string): void {
+  editCell(files, path, 'cc-user-goal', label)
+}
+
+function editCell(files: Files, path: string, cellId: string, label: string): void {
   const f = files.get(path)
   if (!f) throw new Error('no file to edit')
   const cells = childElements(f.text, 'mxfile')
   void cells
-  const re = /(<(?:mxCell|object|UserObject)\b[^>]*\bid="cc-user-goal"[^>]*?\b(?:value|label)=")([^"]*)(")/
-  if (!re.test(f.text)) throw new Error('goal cell not found in file')
+  const re = new RegExp(`(<(?:mxCell|object|UserObject)\\b[^>]*\\bid="${cellId}"[^>]*?\\b(?:value|label)=")([^"]*)(")`)
+  if (!re.test(f.text)) throw new Error(`${cellId} cell not found in file`)
   const text = f.text.replace(re, (_m, a, _b, c) => `${a}${label}${c}`)
   files.set(path, { text, version: f.version + 1000 })
 }
@@ -391,4 +395,170 @@ test("a person's own shape shows in the pane outline and stays in the file", asy
   await w.clock.advance(2000)
   expect(fileAt(files, path).text).toContain('id="mine1"')
   expect(fileAt(files, path).text).toContain('My box')
+})
+
+// ---------------------------------------------------------------- machine map entrypoints
+
+test('the machine map has columns for cli and claude-desktop records and none for sdk-cli', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  w.put(`${HOME}/.claude/sessions/1.json`, record(SID, 'Cli session', `${HOME}/proj`, 'interactive', 'cli'))
+  w.put(`${HOME}/.claude/sessions/2.json`, record('99999999-0000-4000-8000-000000000002', 'Desktop session', `${HOME}/d`, 'interactive', 'claude-desktop'))
+  w.put(`${HOME}/.claude/sessions/3.json`, record('88888888-0000-4000-8000-000000000003', 'Oneoff session', `${HOME}/o`, 'interactive', 'sdk-cli'))
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await $.prompt.submit(submit('Ship the map'))
+  await w.clock.advance(5000)
+
+  const text = fileAt(files, MACHINE).text
+  expect(text).toContain('Cli session')
+  expect(text).toContain('Desktop session')
+  expect(text).not.toContain('Oneoff session')
+})
+
+// ---------------------------------------------------------------- wording of the appended row
+
+const appendedText = (w: ReturnType<typeof world>): string => w.session.appended().map((r) => JSON.stringify(r.message)).join('\n')
+
+test("an edited goal is appended as \"The session map's goal now reads: <goal>\"", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  editGoal(files, path, 'Wording goal')
+  await w.clock.advance(5000)
+
+  expect(appendedText(w)).toContain("[session-map] The session map's goal now reads: Wording goal")
+})
+
+test('a cleared goal is appended as "The session map\'s goal was cleared."', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  editGoal(files, path, '')
+  await w.clock.advance(5000)
+
+  expect(appendedText(w)).toContain("[session-map] The session map's goal was cleared.")
+})
+
+test("an edited note is appended as \"The session map's note now reads: <note>\"", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await boot($, w, files)
+
+  editCell(files, path, 'cc-user-note', 'Wording note')
+  await w.clock.advance(5000)
+
+  expect(appendedText(w)).toContain("[session-map] The session map's note now reads: Wording note")
+})
+
+// ---------------------------------------------------------------- resume and /clear
+
+const NOTE_PLACEHOLDER = '(note to the session: /map note &amp;lt;text&amp;gt;)'
+const GOAL_PLACEHOLDER = '(no goal yet: /map goal &amp;lt;text&amp;gt;)'
+const OLD = `${DIR}/2020-01-01-old-name-abcd1234.drawio`
+
+// A map file from an earlier run of this session, holding the given goal and note labels.
+function seedMap(w: ReturnType<typeof world>, goal: string, note: string): void {
+  const base = buildDrawio({ width: 100, height: 100, nodes: [], edges: [] }, { pageName: 'x' })
+  const cell = (id: string, label: string): string =>
+    `<mxCell id="${id}" value="${label}" vertex="1" parent="1"><mxGeometry x="5" y="5" width="40" height="20" as="geometry"/></mxCell>`
+  w.put(OLD, base.replace(/(<\/root>)/, `${cell('cc-user-goal', goal)}${cell('cc-user-note', note)}$1`))
+}
+
+const mentions = (w: ReturnType<typeof world>, text: string): number =>
+  w.session.appended().filter((r) => JSON.stringify(r.message).includes(text)).length
+
+test('resume: a map file with a goal and a note starts the session with both, appends nothing, and keeps them in the next write', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  seedMap(w, 'Old goal', 'Old note')
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await w.clock.advance(5000)
+
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: Old goal')
+  expect((await $.command.run(run('map', 'note'))).text).toBe('Note: Old note')
+  expect(mentions(w, 'Old goal')).toBe(0)
+  expect(mentions(w, 'Old note')).toBe(0)
+
+  await $.prompt.submit(submit('first prompt after resume'))
+  await w.clock.advance(2000)
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: Old goal')
+  const cells = readUserCells(fileAt(files, OLD).text)
+  expect(cells.goal).toBe('Old goal')
+  expect(cells.note).toBe('Old note')
+  expect(mentions(w, 'Old goal')).toBe(0)
+  expect(mentions(w, 'Old note')).toBe(0)
+})
+
+test('resume: a goal alone is restored and the note stays empty', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  seedMap(w, 'Only goal', NOTE_PLACEHOLDER)
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await w.clock.advance(5000)
+
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: Only goal')
+  expect((await $.command.run(run('map', 'note'))).text).toBe('Note: (none)')
+  expect(mentions(w, 'Only goal')).toBe(0)
+})
+
+test('resume: a note alone is restored and the goal stays empty', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  seedMap(w, GOAL_PLACEHOLDER, 'Only note')
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await w.clock.advance(5000)
+
+  expect((await $.command.run(run('map', 'note'))).text).toBe('Note: Only note')
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: (none)')
+  expect(mentions(w, 'Only note')).toBe(0)
+})
+
+test('resume: placeholder labels in the file count as empty and append nothing', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  seedMap(w, GOAL_PLACEHOLDER, NOTE_PLACEHOLDER)
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await w.clock.advance(5000)
+
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: (none)')
+  expect((await $.command.run(run('map', 'note'))).text).toBe('Note: (none)')
+  expect(appendedText(w)).not.toContain('The session map')
+})
+
+test('resume: a first prompt after resume does not replace the restored goal', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  seedMap(w, 'Restored goal', NOTE_PLACEHOLDER)
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await $.prompt.submit(submit('Something else entirely'))
+  await w.clock.advance(2000)
+  await w.clock.advance(5000)
+
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: Restored goal')
+  expect(readUserCells(fileAt(files, OLD).text).goal).toBe('Restored goal')
+})
+
+test("/clear: session.end with reason 'clear' starts the map over, with no goal and no note, and appends nothing for them", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  seedMap(w, 'Old goal', 'Old note')
+  seedSessions(files, w.put)
+  await $.session.start({ cwd: `${HOME}/proj`, surface: 'terminal', isInteractive: true })
+  await w.clock.advance(5000)
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: Old goal')
+
+  await $.session.end({ reason: 'clear', sessionId: SID, resume: { id: SID } })
+  await w.clock.advance(5000)
+
+  expect((await $.command.run(run('map', 'goal'))).text).toBe('Goal: (none)')
+  expect((await $.command.run(run('map', 'note'))).text).toBe('Note: (none)')
+  expect(mentions(w, 'Old goal')).toBe(0)
+  expect(mentions(w, 'Old note')).toBe(0)
 })

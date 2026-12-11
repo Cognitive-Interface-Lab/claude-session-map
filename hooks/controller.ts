@@ -7,6 +7,7 @@ import type { MapAction, MapView, PersonShapes, SessionMap } from '../types'
 import { buildDrawio, readPersonCells, readUserCells } from './drawio'
 import { GOAL_PLACEHOLDER, NOTE_PLACEHOLDER, layoutSession } from './layout'
 import {
+  ACTIVE_ENTRYPOINTS,
   fileVersion,
   findMapFile,
   openInDrawio,
@@ -31,9 +32,6 @@ const viewAtom = atom({ plugin: 'session-map', key: 'view' } as const, initialVi
 const extrasAtom = atom({ plugin: 'session-map', key: 'extras' } as const, { nodes: [], edges: [] } as PersonShapes, {
   shape: 'extras-1',
 })
-
-// A `-p` run's record says kind 'interactive', entrypoint 'sdk-cli' (seen 2026-12-11), so the entrypoint is what tells a real session.
-const ACTIVE_ENTRYPOINTS: ReadonlySet<string> = new Set(['cli', 'claude-desktop'])
 
 let paths: Paths | undefined
 let mapFile: string | undefined
@@ -109,13 +107,13 @@ async function tellSession($: EngineInterface, text: string): Promise<void> {
 // What /map goal <text> does: dispatch the goal, then tell the session.
 export async function setGoal($: EngineInterface, text: string): Promise<void> {
   await dispatch($, { type: 'goal', text })
-  await tellSession($, `The person set the session goal: ${text}`)
+  await tellSession($, `The session map's goal now reads: ${text}`)
 }
 
 // What /map note <text> does: dispatch the note, then tell the session.
 export async function setNote($: EngineInterface, text: string): Promise<void> {
   await dispatch($, { type: 'note', text })
-  await tellSession($, `The person left a note: ${text}`)
+  await tellSession($, `The session map's note now reads: ${text}`)
 }
 
 // Takes in what the person typed into the map file. Only changes against the map are applied.
@@ -132,7 +130,7 @@ async function absorbEdits($: EngineInterface, fileText: string): Promise<void> 
       await dispatch($, { type: 'goal', text: goal })
       await tellSession(
         $,
-        goal ? `The person changed the session goal in the map to: ${goal}` : 'The person cleared the session goal in the map.',
+        goal ? `The session map's goal now reads: ${goal}` : `The session map's goal was cleared.`,
       )
     }
   }
@@ -143,7 +141,7 @@ async function absorbEdits($: EngineInterface, fileText: string): Promise<void> 
     const current: SessionMap = await read($, mapAtom)
     if (note !== current.session.note) {
       await dispatch($, { type: 'note', text: note })
-      if (note) await tellSession($, `The person left a note in the map: ${note}`)
+      if (note) await tellSession($, `The session map's note now reads: ${note}`)
     }
   }
 }
@@ -230,7 +228,8 @@ async function poll($: EngineInterface): Promise<void> {
 }
 
 // Works out the paths and the map file for this session, then records the session in the map.
-export async function start($: EngineInterface, cwd: string, isInteractive: boolean): Promise<void> {
+// `restore` is true when the session resumes: a goal or note the map file already holds is put back, silently.
+export async function start($: EngineInterface, cwd: string, isInteractive: boolean, restore = true): Promise<void> {
   const p = await resolvePaths($)
   paths = p
   const id = await $.session.id()
@@ -249,8 +248,27 @@ export async function start($: EngineInterface, cwd: string, isInteractive: bool
   mapFile = await findMapFile($, p, map)
   lastSeenVersion = await fileVersion($, mapFile)
   const existing = await readText($, mapFile)
-  if (existing !== null) await setExtras($, existing)
+  if (existing !== null) {
+    await setExtras($, existing)
+    if (restore) await restoreCells($, existing)
+  }
   dirty = true
+}
+
+// Puts back the goal and note that the map file holds. No row is sent: the resumed conversation already holds the earlier ones.
+async function restoreCells($: EngineInterface, fileText: string): Promise<void> {
+  const cells = readUserCells(fileText)
+  if (!cells.ok) return
+  if (cells.goal !== undefined) {
+    const g = cells.goal.trim()
+    const goal = g === GOAL_PLACEHOLDER ? '' : g
+    if (goal) await dispatch($, { type: 'goal', text: goal })
+  }
+  if (cells.note !== undefined) {
+    const t = cells.note.trim()
+    const note = t === NOTE_PLACEHOLDER ? '' : t
+    if (note) await dispatch($, { type: 'note', text: note })
+  }
 }
 
 // The session.end work. `clearing` is true when the session ends by /clear: the map starts again for the same cwd.
@@ -261,7 +279,7 @@ export async function endSession($: EngineInterface, clearing: boolean): Promise
   if (clearing) {
     if (paths && active) await removeState($, paths, map.session.id)
     await update($, mapAtom, () => emptyMap())
-    await start($, map.session.cwd, active)
+    await start($, map.session.cwd, active, false)
   } else {
     cancelTimers()
     if (paths && active) await removeState($, paths, map.session.id)
