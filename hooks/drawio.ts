@@ -1,6 +1,6 @@
 // session-map: the draw.io writer. Pure: builds the mxfile text, keeps the person's cells, and reads back their two editable cells.
 
-import type { Layout, LayoutEdge, LayoutNode, PersonShapes, UserCells } from '../types'
+import type { DrawioPage, Layout, LayoutEdge, LayoutNode, PersonShapes, UserCells } from '../types'
 import { styleFor } from './palette'
 import { childElements, diagramModel, escapeAttr, stripHtml } from './xml'
 import type { XmlElement } from './xml'
@@ -19,11 +19,11 @@ const HTML_ESCAPES = new Map<string, string>([
 ])
 
 /** Plain text → HTML label body: & < > " escaped, newlines → <br>. */
-function htmlText(text: string): string {
+export function htmlText(text: string): string {
   return text.replace(/[&<>"]|\r\n|\r|\n/g, (m) => HTML_ESCAPES.get(m) ?? '<br>')
 }
 
-function attr(name: string, value: string): string {
+export function attr(name: string, value: string): string {
   return `${name}="${escapeAttr(value)}"`
 }
 
@@ -75,15 +75,23 @@ export function edgeCellXml(edge: LayoutEdge): string {
   )
 }
 
-function mapPage(layout: Layout, pageName: string, keptCells: string[]): string {
-  const cells = [...layout.nodes.map(nodeCellXml), ...layout.edges.map(edgeCellXml), ...keptCells]
+/** One diagram page with the mxGraphModel attributes every page of the file shares. */
+function modelPage(id: string, name: string, width: number, height: number, cells: string[]): string {
   return (
-    `<diagram ${attr('id', MAP_DIAGRAM_ID)} ${attr('name', pageName)}>` +
+    `<diagram ${attr('id', id)} ${attr('name', name)}>` +
     `<mxGraphModel dx="1000" dy="800" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" ` +
-    `page="0" pageScale="1" pageWidth="${layout.width}" pageHeight="${layout.height}" math="0" shadow="0">` +
+    `page="0" pageScale="1" pageWidth="${width}" pageHeight="${height}" math="0" shadow="0">` +
     `<root><mxCell id="0"/><mxCell id="1" parent="0"/>${cells.join('\n')}</root>` +
     `</mxGraphModel></diagram>`
   )
+}
+
+function mapPage(layout: Layout, pageName: string, keptCells: string[]): string {
+  return modelPage(MAP_DIAGRAM_ID, pageName, layout.width, layout.height, [
+    ...layout.nodes.map(nodeCellXml),
+    ...layout.edges.map(edgeCellXml),
+    ...keptCells,
+  ])
 }
 
 /** Index just past the '>' that closes a start tag, skipping '>' inside quoted attribute values. */
@@ -102,10 +110,10 @@ function startTagEnd(raw: string): number {
   return raw.length
 }
 
-/** The page verbatim, with its id changed from cc-map to cc-map-unread so it never collides with ours. */
-function renameUnread(raw: string): string {
+/** The page verbatim, with its id changed from <id> to <id>-unread so it never collides with ours. */
+function renameUnread(raw: string, id: string): string {
   const end = startTagEnd(raw)
-  const tag = raw.slice(0, end).replace(/(\sid\s*=\s*)(["'])cc-map\2/, '$1$2cc-map-unread$2')
+  const tag = raw.slice(0, end).replace(new RegExp(`(\\sid\\s*=\\s*)(["'])${id}\\2`), `$1$2${id}-unread$2`)
   return tag + raw.slice(end)
 }
 
@@ -127,23 +135,42 @@ function cellText(el: XmlElement): string {
   return el.name === 'mxCell' ? (el.attrs.value ?? '') : (el.attrs.label ?? '')
 }
 
-export function buildDrawio(layout: Layout, opts: { pageName: string; existing?: string | null }): string {
-  const oldPages = opts.existing ? childElements(opts.existing, 'mxfile').filter((el) => el.name === 'diagram') : []
-  const oldMap = oldPages.find((el) => el.attrs.id === MAP_DIAGRAM_ID)
-  const oldCells = oldMap ? rootCells(oldMap) : null
-  const ours = mapPage(layout, opts.pageName, oldCells ? oldCells.filter(isPersonCell).map((el) => el.raw) : [])
+/**
+ * The slot one page id takes: the page as built, with the person cells of the old page with that id, then the old
+ * copies we cannot use (not decodable, or a second page with that id), verbatim under <id>-unread.
+ */
+function pageSlot(oldPages: XmlElement[], id: string, build: (keptCells: string[]) => string): string[] {
+  const old = oldPages.find((el) => el.attrs.id === id)
+  const oldCells = old ? rootCells(old) : null
+  const written = build(oldCells ? oldCells.filter(isPersonCell).map((el) => el.raw) : [])
+  const unread = oldPages
+    .filter((el) => el.attrs.id === id && (el !== old || oldCells === null))
+    .map((el) => renameUnread(el.raw, id))
+  return [written, ...unread]
+}
 
-  // Old cc-map pages we cannot use are kept verbatim under another id, right after ours.
-  const unreadMaps = oldPages
-    .filter((el) => el.attrs.id === MAP_DIAGRAM_ID && (el !== oldMap || oldCells === null))
-    .map((el) => renameUnread(el.raw))
-  const mapSlot = [ours, ...unreadMaps]
+export function buildDrawio(
+  layout: Layout,
+  opts: { pageName: string; existing?: string | null; pages?: readonly DrawioPage[] },
+): string {
+  const oldPages = opts.existing ? childElements(opts.existing, 'mxfile').filter((el) => el.name === 'diagram') : []
+  const extras = opts.pages ?? []
+  const ownIds = new Set([MAP_DIAGRAM_ID, ...extras.map((p) => p.id)])
+
+  // The tree first, then the extra pages in the order given; all of them sit where the tree page sits.
+  const head = [
+    ...pageSlot(oldPages, MAP_DIAGRAM_ID, (kept) => mapPage(layout, opts.pageName, kept)),
+    ...extras.flatMap((p) =>
+      pageSlot(oldPages, p.id, (kept) => modelPage(p.id, p.name, p.width, p.height, [p.cells, ...kept])),
+    ),
+  ]
+  const oldMap = oldPages.find((el) => el.attrs.id === MAP_DIAGRAM_ID)
 
   const pages: string[] = []
-  if (!oldMap) pages.push(...mapSlot)
+  if (!oldMap) pages.push(...head)
   for (const page of oldPages) {
-    if (page === oldMap) pages.push(...mapSlot)
-    else if (page.attrs.id !== MAP_DIAGRAM_ID) pages.push(page.raw)
+    if (page === oldMap) pages.push(...head)
+    else if (!ownIds.has(page.attrs.id ?? '')) pages.push(page.raw)
   }
 
   return `<mxfile host="session-map" agent="session-map" compressed="false">${pages.join('\n')}</mxfile>`

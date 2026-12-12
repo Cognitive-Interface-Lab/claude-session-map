@@ -192,6 +192,14 @@ function keyOf(el: FoundElement | undefined, what: string): string {
   return key
 }
 
+// The pane opens on the timeline; the tree cases switch to the tree first. Idempotent: the view persists.
+async function mountTree($: Engine, surface: Surface): Promise<Pane> {
+  const ui = await mount($, surface)
+  const toggle = await ui.find({ type: 'Button', text: /Show tree/ })
+  if (toggle !== undefined) await ui.press({ key: keyOf(toggle, 'the Show tree button') })
+  return ui
+}
+
 // Every Text's words on a terminal drawing; on desktop, the Svg alt (the outline) plus Text rows.
 async function words(ui: Pane): Promise<string> {
   const texts = await ui.findAll({ type: 'Text' })
@@ -275,7 +283,7 @@ test('the first prompt line becomes the goal and a later prompt does not replace
   await $.prompt.submit(submit('Something else entirely'))
 
   for (const surface of SURFACES) {
-    const ui = await mount($, surface)
+    const ui = await mountTree($, surface)
     const all = await words(ui)
     expect(all).toContain('Fix the login bug')
     expect(all).not.toContain('more detail here')
@@ -329,7 +337,7 @@ test('a tool call with no agentId shows as the session "now"', async ($, on) => 
   await $.tool.call({ tool: 'Bash', command: 'npm test' })
 
   for (const surface of SURFACES) {
-    const ui = await mount($, surface)
+    const ui = await mountTree($, surface)
     expect(await words(ui)).toContain('Bash: npm test')
     await ui.unmount()
   }
@@ -340,7 +348,7 @@ test('a tool call with the agentId of a running agent is that agent\'s last tool
   await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
   await $.tool.call(grepCall('needle', 'a1'))
 
-  const ui = await mount($, 'terminal')
+  const ui = await mountTree($, 'terminal')
   const all = await words(ui)
   expect(all).toContain('Grep')
   expect(all).not.toMatch(/now:?.*Grep/i)
@@ -355,7 +363,7 @@ test('TaskCreate adds a pending task, TaskUpdate completes it', async ($, on) =>
 
   await $.tool.call({ tool: 'TaskCreate', subject: 'Write tests', description: 'd' })
   for (const surface of SURFACES) {
-    const ui = await mount($, surface)
+    const ui = await mountTree($, surface)
     const all = await words(ui)
     expect(all).toContain('Write tests')
     expect(all).toMatch(/Plan\s+0\/1 done/)
@@ -365,7 +373,7 @@ test('TaskCreate adds a pending task, TaskUpdate completes it', async ($, on) =>
   r.say.tool = () => ({ result: {} })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
   for (const surface of SURFACES) {
-    const ui = await mount($, surface)
+    const ui = await mountTree($, surface)
     expect(await words(ui)).toMatch(/Plan\s+1\/1 done/)
     await ui.unmount()
   }
@@ -393,7 +401,7 @@ test('TodoWrite replaces the tasks with the todos', async ($, on) => {
   await $.tool.call({ tool: 'TodoWrite', todos: [{ content: 'gamma', status: 'pending', activeForm: 'g' }] })
 
   for (const surface of SURFACES) {
-    const ui = await mount($, surface)
+    const ui = await mountTree($, surface)
     const all = await words(ui)
     expect(all).toContain('gamma')
     expect(all).not.toContain('alpha')
@@ -412,7 +420,7 @@ test('a spawn shows a running agent; a nested spawn sits under it; a report comp
   r.say.spawn = () => ({ model: 'x', agentId: 'a2' })
   await $.agent.spawn(spawnInput('read tests', 'Plan', 'u2', { parentAgentId: 'a1' }))
 
-  const term = await mount($, 'terminal')
+  const term = await mountTree($, 'terminal')
   const row1 = await term.find({ type: 'Text', text: /Explore/ })
   expect(row1?.text).toMatch(/▶ Explore — find callers/)
   const row2 = await term.find({ type: 'Text', text: /read tests/ })
@@ -422,7 +430,7 @@ test('a spawn shows a running agent; a nested spawn sits under it; a report comp
   expect(indent(row2?.text ?? '')).toBeGreaterThan(indent(row1?.text ?? ''))
   await term.unmount()
 
-  const desk = await mount($, 'desktop')
+  const desk = await mountTree($, 'desktop')
   const svg = await desk.find({ type: 'Svg' })
   expect(String(svg?.props.source)).toContain('Explore')
   expect(String(svg?.props.alt)).toContain('find callers')
@@ -435,7 +443,7 @@ test('a spawn shows a running agent; a nested spawn sits under it; a report comp
     agentId: 'a2', subagentType: 'Plan', status: 'completed', text: 'done too', provider: BUILTIN,
   })
 
-  const after = await mount($, 'terminal')
+  const after = await mountTree($, 'terminal')
   const t = await after.findAll({ type: 'Text', text: /Explore|Plan —/ })
   expect(t.length).toBeGreaterThan(0)
   for (const row of t) expect(row.text).not.toContain('▶')
@@ -526,7 +534,7 @@ test('terminal pane draws outline rows: goal, agent, plan progress', async ($, o
   await $.tool.call({ tool: 'TaskCreate', subject: 'Write tests', description: 'd' })
   await $.tool.call({ tool: 'TaskUpdate', taskId: '1', status: 'completed' })
 
-  const ui = await mount($, 'terminal')
+  const ui = await mountTree($, 'terminal')
   expect((await ui.find({ type: 'Text', text: /◎ Goal:/ }))?.text).toContain('Ship it')
   expect((await ui.find({ type: 'Text', text: /Explore/ }))?.text).toContain('▶ Explore — find callers')
   expect((await ui.find({ type: 'Text', text: /Plan/ }))?.text).toMatch(/Plan\s+1\/1 done/)
@@ -540,7 +548,7 @@ test('desktop pane draws an Svg picture with the outline as alt, and its buttons
   await started($, on)
   await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
 
-  const ui = await mount($, 'desktop')
+  const ui = await mountTree($, 'desktop')
   const svg = await ui.find({ type: 'Svg' })
   expect(String(svg?.props.source)).toContain('Explore')
   expect(String(svg?.props.alt)).toMatch(/Explore — find callers/)
@@ -602,7 +610,7 @@ test('a prompt goal is redacted before it is shown', async ($, on) => {
   await $.prompt.submit(submit('deploy with token SECRET'))
 
   for (const surface of SURFACES) {
-    const ui = await mount($, surface)
+    const ui = await mountTree($, surface)
     const all = await words(ui)
     expect(all).toContain('deploy with token [redacted]')
     expect(all).not.toContain('SECRET')
@@ -615,7 +623,7 @@ test('a Bash command is redacted before it is shown as "now"', async ($, on) => 
   await $.tool.call({ tool: 'Bash', command: 'curl -H SECRET host' })
 
   for (const surface of SURFACES) {
-    const ui = await mount($, surface)
+    const ui = await mountTree($, surface)
     const all = await words(ui)
     expect(all).toContain('[redacted]')
     expect(all).not.toContain('SECRET')
@@ -691,5 +699,154 @@ test('an agent the engine does not list stays running after the poll', async ($,
   const ui = await mount($, 'desktop')
   const label = String((await ui.find({ type: 'Button', text: /Explore/ }))?.props.label)
   expect(label).toMatch(/^▶/)
+  await ui.unmount()
+})
+
+// ---------------------------------------------------------------- pane: flow (timeline) view
+
+const TOGGLE_FLOW = /Show tree/
+
+test('the pane opens on the timeline with a Show tree button, on both surfaces', async ($, on) => {
+  await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+
+  for (const surface of SURFACES) {
+    const ui = await mount($, surface)
+    expect(await ui.find({ type: 'Button', text: TOGGLE_FLOW })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /Show flow/ })).toBeUndefined()
+    // The timeline's time axis is present; the tree's agent row is not.
+    expect(await words(ui)).toContain('0m')
+    if (surface === 'terminal') expect(await ui.find({ type: 'Text', text: /▶ Explore — find callers/ })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('the flow view keeps the goal and plan lines on the terminal', async ($, on) => {
+  const r = await started($, on)
+  r.say.tool = () => ({ result: { task: { id: '1', subject: 'Write tests' } } })
+  await $.command.run(runMap('goal Ship it'))
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Write tests', description: 'd' })
+
+  const ui = await mount($, 'terminal')
+  expect((await ui.find({ type: 'Text', text: /◎ Goal:/ }))?.text).toContain('Ship it')
+  expect((await ui.find({ type: 'Text', text: /Plan/ }))?.text).toMatch(/Plan\s+0\/1 done/)
+  expect(await ui.find({ type: 'Svg' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a running agent is a lane row with the running mark and a bar (terminal) and a labelled lane in the Svg (desktop)', async ($, on) => {
+  const r = await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  await r.clock.advance(120_000)
+
+  const term = await mount($, 'terminal')
+  const lane = await term.find({ type: 'Text', text: /Explore/ })
+  expect(lane?.text).toContain('▶')
+  expect(lane?.text).toContain('━')
+  await term.unmount()
+
+  const desk = await mount($, 'desktop')
+  const svg = await desk.find({ type: 'Svg' })
+  expect(String(svg?.props.source)).toContain('Explore')
+  expect(String(svg?.props.source)).toContain('now')
+  expect(String(svg?.props.alt)).toContain('Explore')
+  expect(String(svg?.props.alt)).toContain('0m')
+  await desk.unmount()
+})
+
+test('a reported agent\'s lane shows the done mark and the first line of its report after the bar', async ($, on) => {
+  const r = await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  await r.clock.advance(120_000)
+  await $.agent.report({
+    agentId: 'a1', subagentType: 'Explore', status: 'completed', text: 'Found 3 callers\nsecond line', provider: BUILTIN,
+  })
+
+  const ui = await mount($, 'terminal')
+  const lane = (await ui.find({ type: 'Text', text: /Explore/ }))?.text ?? ''
+  expect(lane).toContain('✓')
+  expect(lane).not.toContain('▶')
+  const bar = lane.lastIndexOf('━')
+  const report = lane.indexOf('Found 3 callers')
+  expect(bar).toBeGreaterThanOrEqual(0)
+  expect(report).toBeGreaterThan(bar)
+  expect(lane).not.toContain('second line')
+  await ui.unmount()
+})
+
+test('a spawned bar starts with the spawn mark', async ($, on) => {
+  const r = await started($, on)
+  await $.prompt.submit(submit('go'))
+  await r.clock.advance(60_000)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  await r.clock.advance(120_000)
+
+  const ui = await mount($, 'terminal')
+  expect((await ui.find({ type: 'Text', text: /Explore/ }))?.text).toContain('├')
+  await ui.unmount()
+})
+
+test('a prompt draws a dot on the session lane', async ($, on) => {
+  await started($, on)
+  await $.prompt.submit(submit('Fix the login bug'))
+
+  const ui = await mount($, 'terminal')
+  const rows = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  expect(rows.some(t => t.includes('●') && !t.includes('Goal'))).toBe(true)
+  await ui.unmount()
+})
+
+test('a tool call and a busy turn leave times on the timeline', async ($, on) => {
+  const r = await started($, on)
+  await $.turn.start({ text: 'x', turnId: 't1' })
+  await r.clock.advance(120_000)
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  await r.clock.advance(120_000)
+  await $.turn.complete(DONE('t1'))
+
+  const ui = await mount($, 'terminal')
+  const all = await words(ui)
+  expect(all).toMatch(/\d+m/)
+  await ui.unmount()
+})
+
+test('toggling to the tree and back returns to the timeline', async ($, on) => {
+  await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+
+  for (const surface of SURFACES) {
+    const ui = await mount($, surface)
+    await ui.press({ key: keyOf(await ui.find({ type: 'Button', text: /Show tree/ }), 'Show tree') })
+    expect(await ui.find({ type: 'Button', text: /Show flow/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /Show tree/ })).toBeUndefined()
+    if (surface === 'terminal') {
+      expect((await ui.find({ type: 'Text', text: /Explore/ }))?.text).toContain('▶ Explore — find callers')
+    }
+
+    await ui.press({ key: keyOf(await ui.find({ type: 'Button', text: /Show flow/ }), 'Show flow') })
+    expect(await ui.find({ type: 'Button', text: /Show tree/ })).toBeDefined()
+    expect(await ui.find({ type: 'Button', text: /Show flow/ })).toBeUndefined()
+    expect(await words(ui)).toContain('0m')
+    await ui.unmount()
+  }
+})
+
+test('in the flow view a lane\'s node button shows the same details as in the tree view', async ($, on) => {
+  await started($, on)
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  await $.agent.report({
+    agentId: 'a1', subagentType: 'Explore', status: 'completed', text: 'Found 3 callers', provider: BUILTIN,
+  })
+
+  const ui = await mount($, 'desktop')
+  expect(await ui.find({ type: 'Markdown' })).toBeUndefined()
+  const btn = (await ui.findAll({ type: 'Button' })).find(b => String(b.props.label).includes('Explore'))
+  await ui.press({ key: keyOf(btn, 'the Explore node button') })
+  const flowDetails = String((await ui.find({ type: 'Markdown' }))?.props.text)
+  expect(flowDetails).toContain('Explore')
+  expect(flowDetails).toContain('Found 3 callers')
+
+  await ui.press({ key: keyOf(await ui.find({ type: 'Button', text: /Show tree/ }), 'Show tree') })
+  expect(String((await ui.find({ type: 'Markdown' }))?.props.text)).toBe(flowDetails)
   await ui.unmount()
 })

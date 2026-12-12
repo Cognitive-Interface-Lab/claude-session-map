@@ -9,6 +9,7 @@ draw.io file you can open, edit and keep, offline.
 | You want | Do |
 | --- | --- |
 | See the map | it opens by itself: at start in the terminal, when the desktop app connects there; `/map` reopens it |
+| See the flow over time | the pane opens on the timeline; **Show tree** / **Show flow** switches views; in draw.io, the file's **Flow** page |
 | Open the file in draw.io | `/map drawio` or the pane's **Open in draw.io** button |
 | Set the goal | `/map goal <text>`, the pane's goal box, or edit the Goal box in the .drawio file |
 | Leave a note for the session | `/map note <text>`, the pane's note box, or edit the Note box in the file |
@@ -39,7 +40,27 @@ claude plugin test ~/.claude/mods/session-map
 tsc -p ~/.claude/mods/session-map     # extends .claude-plugin/types/tsconfig.json, which the engine writes when it loads the mod
 ```
 
+See the look without a live session (the desktop picture included) with `scripts/preview.ts`: it renders a sample session, or a saved state file, through the same code. It writes `flow.svg`, `tree.svg` and `map.drawio` and prints the terminal timeline at 100 and 60 columns:
+
+```bash
+tsx ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview                                   # sample session
+tsx ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview ~/.claude/session-map/state/<id>.json   # a live session's state
+```
+
+Open the SVGs in a browser, the `.drawio` in draw.io. `tsx` comes with any Node project (`npx tsx` works too).
+
 ## What it shows
+
+Two views of the same state. The **timeline** (the default) has one lane per actor, the session first and then each subagent under whoever started it, with time running left to right:
+
+- the session's lane: a bar for each turn it was busy, a ● for each prompt, ticks for its tool calls;
+- an agent's lane: a bar from its start to its end (or to now, pulsing, while it runs), ticks for its last tool calls, its mark at the end (✓ done, ✗ failed, ■ stopped) and the first line of its report after it;
+- dashed links where an agent was started and green links (red when it failed) where it reported back;
+- the time axis counts from the session's start (`5m`, `1h20m`); idle stretches over 2 minutes fold into a narrow `40m idle` break, so a long session stays readable;
+- a dashed orange line at now.
+
+The terminal draws the same timeline in text. The **tree** shows:
+
 
 - **Goal**: set by `/map goal`, the pane or the file; until then, the first line of the session's first prompt.
 - **Plan**: the session's tasks (`TaskCreate`/`TaskUpdate`, or `TodoWrite`), coloured pending, in progress or done.
@@ -57,6 +78,8 @@ tsc -p ~/.claude/mods/session-map     # extends .claude-plugin/types/tsconfig.js
 - **One model, two outputs.** The mod keeps one state, lays it out once, and writes the same layout as the pane's SVG and the file's draw.io XML. No draw.io process runs per update.
 - **Who owns which cell.** Cells whose id starts with `cc-` are the mod's and are rewritten on each save. Every other cell is yours and is kept as it is. `cc-user-goal` and `cc-user-note` are yours too: the mod reads them back. Moving a generated box in draw.io lasts only until the next save.
 - **Uncompressed XML.** The file is written with `compressed="false"`, which draw.io honours on save. A compressed page is still read, through a small built-in inflate, since the runtime has no `DecompressionStream`.
+- **The timeline is laid out once, in abstract units** (`hooks/flow.ts`): pixels for the picture and the file, character cells for the terminal, so the three outputs cannot disagree. Times are shown as time since the session started, since the mod's sandbox may not know the local time zone.
+- **History is capped.** The map keeps the last 50 prompts, 200 turns, 40 of the session's tool calls and 20 per agent; older ticks drop off the timeline, the bars stay.
 - **Writes are batched** every 2 s and skipped when nothing changed. The file is polled every 5 s for your edits.
 - **Your save always wins.** Each write names the file version the mod last read (`$.fs.write` `ifVersion`); if draw.io saved in between, the write is dropped, your save is read on the next tick and the map is written again around it.
 - **Resuming picks the map back up.** A session finds its file again by its id (the file name ends in the id's first 8 characters), so `claude -c` / `--resume` reuses it and reads the Goal and Note back in, without adding a row to the conversation. `/clear` starts the map over.
@@ -81,13 +104,16 @@ tsc -p ~/.claude/mods/session-map     # extends .claude-plugin/types/tsconfig.js
 | --- | --- |
 | `types/index.d.ts` | the type contract: every shape the mod keeps or draws |
 | `hooks/model.ts` | the reducer: events into state (pure) |
-| `hooks/controller.ts` | the session's state (its three atoms live here alone: the engine wants every state read in the file that declares it), which sessions write, saving the file, reading your edits and shapes back, the machine map, commands |
+| `hooks/controller.ts` | the session's state (its four atoms live here alone: the engine wants every state read in the file that declares it), which sessions write, saving the file, reading your edits and shapes back, the machine map, commands |
 | `hooks/layout.ts`, `hooks/palette.ts` | state into boxes and edges; colours per status (pure) |
 | `hooks/svg.ts` | layout into the pane's SVG (pure) |
 | `hooks/drawio.ts`, `hooks/xml.ts`, `hooks/inflate.ts` | layout into draw.io XML, merge with your cells, read your edits back (pure) |
 | `hooks/outline.ts` | state into the terminal's text outline (pure) |
+| `hooks/flow.ts` | state into the timeline layout: lanes, folded idle time, bars, marks, links (pure) |
+| `hooks/flowsvg.ts`, `hooks/flowdrawio.ts`, `hooks/flowtext.ts` | the timeline as the pane's SVG, the file's Flow page, the terminal's text (pure) |
 | `hooks/machine.ts` | every live session into one layout (pure) |
 | `hooks/io.ts` | paths, file writes, peer sessions, launching draw.io |
 | `hooks/pane.tsx` | the pane |
 | `hooks/register.tsx` | event wiring only: each hook calls the controller |
 | `tests/` | `claude plugin test` suites |
+| `scripts/preview.ts` | renders a sample or saved session to SVG, `.drawio` and text, to check the look (dev only, not loaded by the engine) |

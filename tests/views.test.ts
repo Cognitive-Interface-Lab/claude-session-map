@@ -14,9 +14,9 @@ function must<T>(v: T | undefined, what: string): T {
   return v
 }
 
-const VIEW: MapView = { zoom: 1, panX: 0, panY: 0, collapsed: [] }
+const VIEW: MapView = { zoom: 1, panX: 0, panY: 0, collapsed: [], mode: 'tree' }
 const agent = (id: string, o: Partial<MapAgent> = {}): MapAgent => ({
-  id, type: 'Explore', description: 'look around', status: 'running', startedAt: 1, toolCount: 0, ...o,
+  id, type: 'Explore', description: 'look around', status: 'running', startedAt: 1, toolCount: 0, ticks: [], ...o,
 })
 const byId = (l: Layout, id: string): LayoutNode => {
   const n = l.nodes.find((x) => x.id === id)

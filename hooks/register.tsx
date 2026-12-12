@@ -56,7 +56,7 @@ export const register: Register = on => {
     const r = await next(e)
     try {
       if (!e.isMeta && !e.command && r.drop === undefined) {
-        await dispatch($, { type: 'prompt', text: await $.session.redact(e.text) })
+        await dispatch($, { type: 'prompt', text: await $.session.redact(e.text), at: await $.clock.now() })
       }
     } catch (err) {
       report($, err)
@@ -66,7 +66,7 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     try {
-      if (e.agentId === undefined) await dispatch($, { type: 'busy', busy: true })
+      if (e.agentId === undefined) await dispatch($, { type: 'busy', busy: true, at: await $.clock.now() })
     } catch (err) {
       report($, err)
     }
@@ -75,7 +75,7 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     try {
-      if (e.agentId === undefined) await dispatch($, { type: 'busy', busy: false })
+      if (e.agentId === undefined) await dispatch($, { type: 'busy', busy: false, at: await $.clock.now() })
     } catch (err) {
       report($, err)
     }
@@ -88,6 +88,7 @@ export const register: Register = on => {
         type: 'tool',
         agentId: e.agentId,
         summary: await $.session.redact(toolSummary(e.tool, e as unknown as Record<string, unknown>)),
+        at: await $.clock.now(),
       })
     } catch (err) {
       report($, err)

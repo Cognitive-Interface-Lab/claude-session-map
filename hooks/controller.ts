@@ -5,6 +5,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Timer } from 'claude-code'
 import type { MapAction, MapView, PersonShapes, SessionMap } from '../types'
 import { buildDrawio, readPersonCells, readUserCells } from './drawio'
+import { layoutFlow, pictureFlowOptions } from './flow'
+import { FLOW_DIAGRAM_ID, flowCells } from './flowdrawio'
 import { GOAL_PLACEHOLDER, NOTE_PLACEHOLDER, layoutSession } from './layout'
 import {
   ACTIVE_ENTRYPOINTS,
@@ -26,12 +28,14 @@ import { layoutMachine } from './machine'
 import { emptyMap, reduce } from './model'
 
 // Change a shape tag when the stored value's fields change: it declines what an earlier version stored.
-const mapAtom = atom({ plugin: 'session-map', key: 'map' } as const, emptyMap(), { shape: 'map-1' })
-const initialView: MapView = { zoom: 1, panX: 0, panY: 0, collapsed: [] }
-const viewAtom = atom({ plugin: 'session-map', key: 'view' } as const, initialView, { shape: 'view-1' })
+const mapAtom = atom({ plugin: 'session-map', key: 'map' } as const, emptyMap(), { shape: 'map-2' })
+const initialView: MapView = { zoom: 1, panX: 0, panY: 0, collapsed: [], mode: 'flow' }
+const viewAtom = atom({ plugin: 'session-map', key: 'view' } as const, initialView, { shape: 'view-2' })
 const extrasAtom = atom({ plugin: 'session-map', key: 'extras' } as const, { nodes: [], edges: [] } as PersonShapes, {
   shape: 'extras-1',
 })
+// The last time the map was touched, so running bars in the flow view can grow between events. 0 until the first dispatch.
+const nowAtom = atom({ plugin: 'session-map', key: 'now' } as const, 0, { shape: 'now-1' })
 
 let paths: Paths | undefined
 let mapFile: string | undefined
@@ -45,6 +49,12 @@ let timers: Timer[] = []
 // The pane reads and changes the atoms only through these.
 export async function getMap($: EngineInterface): Promise<SessionMap> {
   return read($, mapAtom)
+}
+
+// The stored time, or the clock's time while nothing has been stored yet.
+export async function getNow($: EngineInterface): Promise<number> {
+  const stored: number = await read($, nowAtom)
+  return stored === 0 ? await $.clock.now() : stored
 }
 
 export async function getView($: EngineInterface): Promise<MapView> {
@@ -94,6 +104,7 @@ export function startTimers($: EngineInterface): void {
 export async function dispatch($: EngineInterface, action: MapAction): Promise<void> {
   const now = await $.clock.now()
   await update($, mapAtom, m => ({ ...reduce(m, action), updatedAt: now }))
+  await update($, nowAtom, () => now)
   dirty = true
 }
 
@@ -161,7 +172,11 @@ async function flush($: EngineInterface): Promise<void> {
     }
     const map: SessionMap = await read($, mapAtom)
     if (map.session.id === '') return
-    const xml = buildDrawio(layoutSession(map, []), { pageName: map.session.name || 'Session', existing })
+    const flow = layoutFlow(map, await $.clock.now(), pictureFlowOptions([]))
+    const pages = [
+      { id: FLOW_DIAGRAM_ID, name: 'Flow', cells: flowCells(flow), width: flow.width + 200, height: flow.height + 8 },
+    ]
+    const xml = buildDrawio(layoutSession(map, []), { pageName: map.session.name || 'Session', existing, pages })
     if (xml !== existing) {
       const v = await writeTextIf($, file, xml, v0 ?? 0)
       if (v === null) dirty = true
@@ -204,6 +219,10 @@ async function poll($: EngineInterface): Promise<void> {
     }
 
     const running = map.agents.filter(a => a.status === 'running')
+    if (map.session.busy || running.length > 0) {
+      const tick = await $.clock.now()
+      await update($, nowAtom, () => tick)
+    }
     if (running.length > 0) {
       const infos = await $.agent.list()
       const at = await $.clock.now()

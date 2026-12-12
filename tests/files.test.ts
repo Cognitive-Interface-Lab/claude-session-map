@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
+import type { AgentSpawnInput } from 'claude-code'
 import { buildDrawio, readUserCells } from '../hooks/drawio'
 import { childElements } from '../hooks/xml'
 
@@ -93,6 +94,7 @@ function world(on: On, files: Files) {
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.start', () => ({ turnId: 't1' }))
   on('tool.call', () => ({ result: {} }))
+  on('agent.spawn', () => ({ model: 'x', agentId: 'a1' }))
   return { clock, session, put, hook }
 }
 
@@ -386,6 +388,9 @@ test("a person's own shape shows in the pane outline and stays in the file", asy
     surface: 'terminal',
     props: { title: 'Session map', isFocused: false, bodyColumns: 80, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
   })
+  const toggle = (await ui.findAll({ type: 'Button' })).find((b) => String(b.props.label).includes('Show tree'))
+  if (toggle === undefined || toggle.key === undefined) throw new Error('expected a keyed Show tree button')
+  await ui.press({ key: toggle.key })
   const texts = (await ui.findAll({ type: 'Text' })).map((t) => t.text).join('\n')
   expect(texts).toContain('Your shapes')
   expect(texts).toContain('□ My box')
@@ -561,4 +566,85 @@ test("/clear: session.end with reason 'clear' starts the map over, with no goal 
   expect((await $.command.run(run('map', 'note'))).text).toBe('Note: (none)')
   expect(mentions(w, 'Old goal')).toBe(0)
   expect(mentions(w, 'Old note')).toBe(0)
+})
+
+// ---------------------------------------------------------------- the Flow page
+
+const spawnExplore: AgentSpawnInput = {
+  tool_use_id: 'u1',
+  prompt: 'p',
+  description: 'find callers',
+  subagentType: 'Explore',
+  provider: { plugin: 'claude-code', tier: 'builtin' },
+  parentModel: 'x',
+  background: false,
+  fork: false,
+}
+
+async function bootWithAgent($: Engine, w: ReturnType<typeof world>, files: Files): Promise<string> {
+  const path = await boot($, w, files)
+  await $.agent.spawn(spawnExplore)
+  await w.clock.advance(2000)
+  return path
+}
+
+test('the file has a Flow page right after the tree page, with cc-flow- cells and the agent type', async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await bootWithAgent($, w, files)
+
+  const text = fileAt(files, path).text
+  const pages = [...text.matchAll(/<diagram\b[^>]*>/g)].map((m) => m[0])
+  expect(pages[0]).toContain('id="cc-map"')
+  expect(pages[1]).toContain('id="cc-flow"')
+  expect(pages[1]).toContain('name="Flow"')
+  const flow = text.slice(text.indexOf('<diagram id="cc-flow"'))
+  expect(flow).toContain('id="cc-flow-')
+  expect(flow).toContain('Explore')
+})
+
+test("a person's own cell on the Flow page survives the next write", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await bootWithAgent($, w, files)
+
+  const f = fileAt(files, path)
+  const mine = '<mxCell id="mineflow1" value="flow note" vertex="1" parent="1"><mxGeometry x="5" y="5" width="40" height="20" as="geometry"/></mxCell>'
+  const at = f.text.indexOf('<diagram id="cc-flow"')
+  expect(at).toBeGreaterThan(0)
+  const rootEnd = f.text.indexOf('</root>', at)
+  expect(rootEnd).toBeGreaterThan(at)
+  const text = f.text.slice(0, rootEnd) + mine + f.text.slice(rootEnd)
+  files.set(path, { text, version: f.version + 1000 })
+
+  await w.clock.advance(5000)
+  await $.prompt.submit(submit('trigger a rewrite'))
+  await w.clock.advance(2000)
+
+  const after = fileAt(files, path).text
+  const flow = after.slice(after.indexOf('<diagram id="cc-flow"'))
+  expect(flow).toContain('id="mineflow1"')
+  expect(flow).toContain('flow note')
+  expect(after.indexOf('id="mineflow1"')).toBeGreaterThan(after.indexOf('<diagram id="cc-flow"'))
+})
+
+test("a person's cell on the tree page still survives when a Flow page exists", async ($, on) => {
+  const files: Files = new Map()
+  const w = world(on, files)
+  const path = await bootWithAgent($, w, files)
+
+  const f = fileAt(files, path)
+  const mine = '<mxCell id="minetree1" value="tree note" vertex="1" parent="1"><mxGeometry x="5" y="5" width="40" height="20" as="geometry"/></mxCell>'
+  const rootEnd = f.text.indexOf('</root>')
+  expect(rootEnd).toBeLessThan(f.text.indexOf('<diagram id="cc-flow"'))
+  files.set(path, { text: f.text.slice(0, rootEnd) + mine + f.text.slice(rootEnd), version: f.version + 1000 })
+
+  await w.clock.advance(5000)
+  await $.prompt.submit(submit('trigger a rewrite'))
+  await w.clock.advance(2000)
+
+  const after = fileAt(files, path).text
+  expect(after).toContain('id="minetree1"')
+  expect(after.indexOf('id="minetree1"')).toBeLessThan(after.indexOf('<diagram id="cc-flow"'))
+  expect(after).toContain('id="cc-flow"')
 })

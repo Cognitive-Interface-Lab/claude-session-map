@@ -22,7 +22,7 @@ const start = (id: string, at = 1): MapAction => ({ type: 'agent.start', id, age
 test('emptyMap has the documented shape', async () => {
   expect(emptyMap()).toEqual({
     v: 1,
-    session: { id: '', name: '', cwd: '', startedAt: 0, goal: '', goalSource: 'none', note: '', busy: false, toolCount: 0 },
+    session: { id: '', name: '', cwd: '', startedAt: 0, goal: '', goalSource: 'none', note: '', busy: false, toolCount: 0, prompts: [], busySpans: [], ticks: [] },
     tasks: [], agents: [], updatedAt: 0,
   })
 })
@@ -104,9 +104,9 @@ test('reduce works on every action type with a frozen input', async () => {
   const base = deepFreeze(run(emptyMap(), start('a'), { type: 'task.create', id: '1', subject: 's' }))
   const actions: MapAction[] = [
     { type: 'session', id: 'i', name: 'n', cwd: '/c', at: 5, repoUrl: 'https://github.com/o/r' },
-    { type: 'rename', name: 'r' }, { type: 'prompt', text: 'p' }, { type: 'goal', text: 'g' },
-    { type: 'note', text: 'n' }, { type: 'busy', busy: true }, { type: 'tool', summary: 's' },
-    { type: 'tool', agentId: 'a', summary: 's' }, { type: 'task.update', id: '1', status: 'completed' },
+    { type: 'rename', name: 'r' }, { type: 'prompt', text: 'p', at: 1 }, { type: 'goal', text: 'g' },
+    { type: 'note', text: 'n' }, { type: 'busy', busy: true, at: 1 }, { type: 'tool', summary: 's', at: 1 },
+    { type: 'tool', agentId: 'a', summary: 's', at: 1 }, { type: 'task.update', id: '1', status: 'completed' },
     { type: 'todos', todos: [{ content: 'c', status: 'pending' }] }, start('b'),
     { type: 'agent.end', id: 'a', status: 'completed', at: 9 },
   ]
@@ -138,21 +138,21 @@ test('rename sets the name', async () => {
   expect(reduce(emptyMap(), { type: 'rename', name: 'x' }).session.name).toBe('x')
 })
 test('prompt sets goal and goalSource prompt while goalSource is none', async () => {
-  const s = reduce(emptyMap(), { type: 'prompt', text: '  do   it\nmore' }).session
+  const s = reduce(emptyMap(), { type: 'prompt', text: '  do   it\nmore', at: 1 }).session
   expect(s.goal).toBe('do it')
   expect(s.goalSource).toBe('prompt')
 })
 test('prompt with no goal text changes nothing', async () => {
-  const s = reduce(emptyMap(), { type: 'prompt', text: ' \n ' }).session
+  const s = reduce(emptyMap(), { type: 'prompt', text: ' \n ', at: 1 }).session
   expect(s.goal).toBe('')
   expect(s.goalSource).toBe('none')
 })
 test('a second prompt does not overwrite a prompt-derived goal', async () => {
-  const m = run(emptyMap(), { type: 'prompt', text: 'first' }, { type: 'prompt', text: 'second' })
+  const m = run(emptyMap(), { type: 'prompt', text: 'first', at: 1 }, { type: 'prompt', text: 'second', at: 1 })
   expect(m.session.goal).toBe('first')
 })
 test('prompt does not overwrite a user goal', async () => {
-  const m = run(emptyMap(), { type: 'goal', text: 'mine' }, { type: 'prompt', text: 'other' })
+  const m = run(emptyMap(), { type: 'goal', text: 'mine' }, { type: 'prompt', text: 'other', at: 1 })
   expect(m.session.goal).toBe('mine')
   expect(m.session.goalSource).toBe('user')
 })
@@ -165,19 +165,19 @@ test('empty goal resets to none and lets a prompt set it again', async () => {
   const m = run(emptyMap(), { type: 'goal', text: 'mine' }, { type: 'goal', text: '   ' })
   expect(m.session.goal).toBe('')
   expect(m.session.goalSource).toBe('none')
-  expect(reduce(m, { type: 'prompt', text: 'p' }).session.goal).toBe('p')
+  expect(reduce(m, { type: 'prompt', text: 'p', at: 1 }).session.goal).toBe('p')
 })
 test('note is trimmed', async () => {
   expect(reduce(emptyMap(), { type: 'note', text: '  n \n' }).session.note).toBe('n')
 })
 test('busy sets busy', async () => {
-  const m = reduce(emptyMap(), { type: 'busy', busy: true })
+  const m = reduce(emptyMap(), { type: 'busy', busy: true, at: 1 })
   expect(m.session.busy).toBe(true)
-  expect(reduce(m, { type: 'busy', busy: false }).session.busy).toBe(false)
+  expect(reduce(m, { type: 'busy', busy: false, at: 1 }).session.busy).toBe(false)
 })
 
 test('tool with a known agentId updates that agent only', async () => {
-  const m = run(emptyMap(), start('a'), { type: 'tool', agentId: 'a', summary: 'Bash: ls' }, { type: 'tool', agentId: 'a', summary: 'Read: x' })
+  const m = run(emptyMap(), start('a'), { type: 'tool', agentId: 'a', summary: 'Bash: ls', at: 1 }, { type: 'tool', agentId: 'a', summary: 'Read: x', at: 1 })
   expect(must(m.agents[0], `m.agents[0]`).lastTool).toBe('Read: x')
   expect(must(m.agents[0], `m.agents[0]`).toolCount).toBe(2)
   expect(m.session.toolCount).toBe(0)
@@ -185,10 +185,10 @@ test('tool with a known agentId updates that agent only', async () => {
 })
 test('tool with an unknown agentId returns the same object', async () => {
   const m = run(emptyMap(), start('a'))
-  expect(reduce(m, { type: 'tool', agentId: 'zzz', summary: 's' })).toBe(m)
+  expect(reduce(m, { type: 'tool', agentId: 'zzz', summary: 's', at: 1 })).toBe(m)
 })
 test('tool without agentId updates the session', async () => {
-  const m = run(emptyMap(), start('a'), { type: 'tool', summary: 'Bash: ls' }, { type: 'tool', summary: 'Bash: pwd' })
+  const m = run(emptyMap(), start('a'), { type: 'tool', summary: 'Bash: ls', at: 1 }, { type: 'tool', summary: 'Bash: pwd', at: 1 })
   expect(m.session.lastTool).toBe('Bash: pwd')
   expect(m.session.toolCount).toBe(2)
   expect(must(m.agents[0], `m.agents[0]`).toolCount).toBe(0)
@@ -255,15 +255,15 @@ test('empty todos clear the tasks', async () => {
 
 test('agent.start appends a running agent with exact fields', async () => {
   const m = reduce(emptyMap(), { type: 'agent.start', id: 'a', parentId: 'p', agentType: 'Explore', description: 'look', at: 5 })
-  expect(m.agents).toEqual([{ id: 'a', parentId: 'p', type: 'Explore', description: 'look', status: 'running', startedAt: 5, toolCount: 0 }])
+  expect(m.agents).toEqual([{ id: 'a', parentId: 'p', type: 'Explore', description: 'look', status: 'running', startedAt: 5, toolCount: 0, ticks: [] }])
 })
 test('agent.start without parentId has no parentId key', async () => {
   const a = must(reduce(emptyMap(), start('a')).agents[0], 'agent')
   expect('parentId' in a).toBe(false)
-  expect(Object.keys(a).sort()).toEqual(['description', 'id', 'startedAt', 'status', 'toolCount', 'type'])
+  expect(Object.keys(a).sort()).toEqual(['description', 'id', 'startedAt', 'status', 'ticks', 'toolCount', 'type'])
 })
 test('a resumed agent goes back to running and loses endedAt, keeping its history', async () => {
-  const m = run(emptyMap(), start('a', 1), { type: 'tool', agentId: 'a', summary: 's' }, { type: 'agent.end', id: 'a', status: 'completed', at: 9 }, start('a', 20))
+  const m = run(emptyMap(), start('a', 1), { type: 'tool', agentId: 'a', summary: 's', at: 1 }, { type: 'agent.end', id: 'a', status: 'completed', at: 9 }, start('a', 20))
   expect(m.agents).toHaveLength(1)
   expect(must(m.agents[0], `m.agents[0]`).status).toBe('running')
   expect('endedAt' in must(m.agents[0], 'agent')).toBe(false)
@@ -400,4 +400,156 @@ test('every status pair: first end wins unless completed is overridden by failed
       // failed <-> stopped is not covered by the contract
     }
   }
+})
+
+// ---- timeline: prompts, busy spans, ticks ----
+const tk = (n: number) => ({ type: 'tool', summary: `s${n}`, at: n }) satisfies MapAction
+const sess = (m: SessionMap) => m.session
+
+test('prompt pushes { at, text } with the first non-empty line, trimmed', async () => {
+  const m = reduce(emptyMap(), { type: 'prompt', text: '\n  \n  hello there  \nsecond', at: 77 })
+  expect(sess(m).prompts).toEqual([{ at: 77, text: 'hello there' }])
+})
+test('prompt text of exactly 200 chars is kept, 201 becomes 199 + ellipsis', async () => {
+  const a = sess(reduce(emptyMap(), { type: 'prompt', text: 'a'.repeat(200), at: 1 })).prompts
+  expect(must(a[0], 'prompt').text).toBe('a'.repeat(200))
+  const b = sess(reduce(emptyMap(), { type: 'prompt', text: 'a'.repeat(201), at: 1 })).prompts
+  expect(must(b[0], 'prompt').text).toBe('a'.repeat(199) + '…')
+})
+test('a later prompt is appended after an earlier one, oldest first', async () => {
+  const m = run(emptyMap(), { type: 'prompt', text: 'one', at: 1 }, { type: 'prompt', text: 'two', at: 2 })
+  expect(sess(m).prompts).toEqual([{ at: 1, text: 'one' }, { at: 2, text: 'two' }])
+  expect(sess(m).goal).toBe('one')
+})
+test('prompts are capped at 50, the oldest dropped', async () => {
+  let m = emptyMap()
+  for (let i = 0; i < 51; i++) m = reduce(m, { type: 'prompt', text: `p${i}`, at: i })
+  expect(sess(m).prompts).toHaveLength(50)
+  expect(must(sess(m).prompts[0], 'first').text).toBe('p1')
+  expect(must(sess(m).prompts[49], 'last').text).toBe('p50')
+})
+
+test('busy true opens a span at the given time', async () => {
+  const m = reduce(emptyMap(), { type: 'busy', busy: true, at: 10 })
+  expect(sess(m).busy).toBe(true)
+  expect(sess(m).busySpans).toEqual([{ from: 10 }])
+})
+test('busy true while the last span is open does not open another', async () => {
+  const m = run(emptyMap(), { type: 'busy', busy: true, at: 10 }, { type: 'busy', busy: true, at: 20 })
+  expect(sess(m).busySpans).toEqual([{ from: 10 }])
+})
+test('busy false closes the open span at the given time', async () => {
+  const m = run(emptyMap(), { type: 'busy', busy: true, at: 10 }, { type: 'busy', busy: false, at: 25 })
+  expect(sess(m).busy).toBe(false)
+  expect(sess(m).busySpans).toEqual([{ from: 10, to: 25 }])
+})
+test('busy false never closes a span before it started: to = max(at, from)', async () => {
+  const m = run(emptyMap(), { type: 'busy', busy: true, at: 50 }, { type: 'busy', busy: false, at: 30 })
+  expect(sess(m).busySpans).toEqual([{ from: 50, to: 50 }])
+})
+test('busy false with no open span leaves spans unchanged', async () => {
+  expect(sess(reduce(emptyMap(), { type: 'busy', busy: false, at: 5 })).busySpans).toEqual([])
+  const m = run(emptyMap(), { type: 'busy', busy: true, at: 1 }, { type: 'busy', busy: false, at: 2 }, { type: 'busy', busy: false, at: 9 })
+  expect(sess(m).busySpans).toEqual([{ from: 1, to: 2 }])
+})
+test('a new turn after a closed one opens a second span', async () => {
+  const m = run(emptyMap(),
+    { type: 'busy', busy: true, at: 1 }, { type: 'busy', busy: false, at: 2 }, { type: 'busy', busy: true, at: 3 })
+  expect(sess(m).busySpans).toEqual([{ from: 1, to: 2 }, { from: 3 }])
+})
+test('busy spans are capped at 200, the oldest dropped', async () => {
+  let m = emptyMap()
+  for (let i = 0; i < 201; i++) m = run(m, { type: 'busy', busy: true, at: i * 10 }, { type: 'busy', busy: false, at: i * 10 + 1 })
+  expect(sess(m).busySpans).toHaveLength(200)
+  expect(must(sess(m).busySpans[0], 'first')).toEqual({ from: 10, to: 11 })
+  expect(must(sess(m).busySpans[199], 'last')).toEqual({ from: 2000, to: 2001 })
+})
+test('busy does not mutate a deep-frozen input', async () => {
+  const open = deepFreeze(reduce(emptyMap(), { type: 'busy', busy: true, at: 10 }))
+  const closed = reduce(open, { type: 'busy', busy: false, at: 20 })
+  expect(sess(open).busySpans).toEqual([{ from: 10 }])
+  expect(sess(open).busy).toBe(true)
+  expect(sess(closed).busySpans).toEqual([{ from: 10, to: 20 }])
+  const frozenEmpty = deepFreeze(emptyMap())
+  expect(sess(reduce(frozenEmpty, { type: 'busy', busy: true, at: 1 })).busySpans).toEqual([{ from: 1 }])
+  expect(sess(frozenEmpty).busySpans).toEqual([])
+})
+test('random busy sequences keep spans ordered, at most one open, and the open one last', async () => {
+  let seed = 12345
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648 }
+  for (let round = 0; round < 10; round++) {
+    let m = emptyMap()
+    let at = 0
+    for (let i = 0; i < 60; i++) {
+      at += Math.floor(rnd() * 5)
+      m = reduce(m, { type: 'busy', busy: rnd() < 0.5, at })
+      const spans = sess(m).busySpans
+      const open = spans.filter((x) => x.to === undefined)
+      expect(open.length).toBeLessThanOrEqual(1)
+      if (open.length === 1) expect(spans[spans.length - 1]).toBe(open[0])
+      expect(sess(m).busy).toBe(open.length === 1)
+      spans.forEach((x, j) => {
+        if (x.to !== undefined) expect(x.to).toBeGreaterThanOrEqual(x.from)
+        const next = spans[j + 1]
+        if (next !== undefined) expect(next.from).toBeGreaterThanOrEqual(x.to ?? Infinity)
+      })
+    }
+  }
+})
+
+test('tool without agentId pushes { at, text } to the session ticks', async () => {
+  const m = reduce(emptyMap(), { type: 'tool', summary: 'Bash: ls', at: 33 })
+  expect(sess(m).ticks).toEqual([{ at: 33, text: 'Bash: ls' }])
+})
+test('session ticks are capped at 40, the oldest dropped', async () => {
+  let m = emptyMap()
+  for (let i = 0; i < 41; i++) m = reduce(m, tk(i))
+  expect(sess(m).ticks).toHaveLength(40)
+  expect(must(sess(m).ticks[0], 'first')).toEqual({ at: 1, text: 's1' })
+  expect(must(sess(m).ticks[39], 'last')).toEqual({ at: 40, text: 's40' })
+})
+test('tick text is cut at 200 chars like prompts', async () => {
+  const m = run(emptyMap(), { type: 'tool', summary: 'x'.repeat(200), at: 1 }, { type: 'tool', summary: 'x'.repeat(201), at: 2 })
+  expect(must(sess(m).ticks[0], 'a').text).toBe('x'.repeat(200))
+  expect(must(sess(m).ticks[1], 'b').text).toBe('x'.repeat(199) + '…')
+})
+test('tool with a known agentId pushes to that agent ticks only', async () => {
+  const m = run(emptyMap(), start('a'), { type: 'tool', agentId: 'a', summary: 'Read: x', at: 8 })
+  expect(agentOf(m).ticks).toEqual([{ at: 8, text: 'Read: x' }])
+  expect(sess(m).ticks).toEqual([])
+})
+test('agent ticks are capped at 20, the oldest dropped', async () => {
+  let m = run(emptyMap(), start('a'))
+  for (let i = 0; i < 21; i++) m = reduce(m, { type: 'tool', agentId: 'a', summary: `s${i}`, at: i })
+  expect(agentOf(m).ticks).toHaveLength(20)
+  expect(must(agentOf(m).ticks[0], 'first')).toEqual({ at: 1, text: 's1' })
+  expect(must(agentOf(m).ticks[19], 'last')).toEqual({ at: 20, text: 's20' })
+})
+test('tool with an unknown agentId leaves the map unchanged (frozen)', async () => {
+  const m = deepFreeze(run(emptyMap(), start('a'), tk(1)))
+  const out = reduce(m, { type: 'tool', agentId: 'zzz', summary: 's', at: 5 })
+  expect(out).toEqual(m)
+  expect(sess(out).ticks).toHaveLength(1)
+})
+test('tool does not mutate a deep-frozen input', async () => {
+  const m = deepFreeze(run(emptyMap(), start('a')))
+  const a = reduce(m, tk(1))
+  const b = reduce(m, { type: 'tool', agentId: 'a', summary: 's', at: 2 })
+  expect(sess(m).ticks).toEqual([])
+  expect(agentOf(m).ticks).toEqual([])
+  expect(sess(a).ticks).toHaveLength(1)
+  expect(agentOf(b).ticks).toHaveLength(1)
+})
+test('prompt does not mutate a deep-frozen input', async () => {
+  const m = deepFreeze(emptyMap())
+  expect(sess(reduce(m, { type: 'prompt', text: 'x', at: 1 })).prompts).toHaveLength(1)
+  expect(sess(m).prompts).toEqual([])
+})
+
+test('the session action keeps prompts, busySpans and ticks', async () => {
+  const before = run(emptyMap(), { type: 'prompt', text: 'p', at: 1 }, { type: 'busy', busy: true, at: 2 }, tk(3))
+  const after = reduce(before, { type: 'session', id: 'i', name: 'n', cwd: '/c', at: 9 })
+  expect(sess(after).prompts).toEqual([{ at: 1, text: 'p' }])
+  expect(sess(after).busySpans).toEqual([{ from: 2 }])
+  expect(sess(after).ticks).toEqual([{ at: 3, text: 's3' }])
 })

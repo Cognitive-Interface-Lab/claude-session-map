@@ -1,4 +1,4 @@
-import type { MapAction, MapAgent, MapSession, MapTask, SessionMap } from '../types'
+import type { BusySpan, FlowTick, MapAction, MapAgent, MapSession, MapTask, SessionMap } from '../types'
 
 // Pure functions over the map: no clock, no `$`, no I/O. Every change returns a new object.
 
@@ -7,11 +7,29 @@ const AGENT_CAP = 200
 const GOAL_MAX = 140
 const SUMMARY_MAX = 80
 const REPORT_MAX = 600
+const MAX_PROMPTS = 50
+const MAX_BUSY_SPANS = 200
+const MAX_SESSION_TICKS = 40
+const MAX_AGENT_TICKS = 20
+const MAX_TICK_TEXT = 200
 
 export function emptyMap(): SessionMap {
   return {
     v: 1,
-    session: { id: '', name: '', cwd: '', startedAt: 0, goal: '', goalSource: 'none', note: '', busy: false, toolCount: 0 },
+    session: {
+      id: '',
+      name: '',
+      cwd: '',
+      startedAt: 0,
+      goal: '',
+      goalSource: 'none',
+      note: '',
+      busy: false,
+      toolCount: 0,
+      prompts: [],
+      busySpans: [],
+      ticks: [],
+    },
     tasks: [],
     agents: [],
     updatedAt: 0,
@@ -24,6 +42,16 @@ function collapse(text: string): string {
 
 function clip(text: string, max: number): string {
   return text.length > max ? text.slice(0, max - 1) + '…' : text
+}
+
+// The newest `max` items, oldest first; the oldest are dropped.
+function keepLast<T>(items: T[], max: number): T[] {
+  return items.length > max ? items.slice(items.length - max) : items
+}
+
+// The prompt's first non-empty line, trimmed; '' when it has none.
+function firstLine(text: string): string {
+  return text.split('\n').map((l) => l.trim()).find((l) => l !== '') ?? ''
 }
 
 export function goalFromPrompt(text: string): string {
@@ -148,10 +176,11 @@ export function reduce(map: SessionMap, action: MapAction): SessionMap {
       return { ...map, session: { ...map.session, name: action.name } }
 
     case 'prompt': {
-      if (map.session.goalSource !== 'none') return map
-      const goal = goalFromPrompt(action.text)
-      if (goal === '') return map
-      return { ...map, session: { ...map.session, goal, goalSource: 'prompt' } }
+      const prompt: FlowTick = { at: action.at, text: clip(firstLine(action.text), MAX_TICK_TEXT) }
+      const prompts = keepLast([...map.session.prompts, prompt], MAX_PROMPTS)
+      const goal = map.session.goalSource === 'none' ? goalFromPrompt(action.text) : ''
+      if (goal === '') return { ...map, session: { ...map.session, prompts } }
+      return { ...map, session: { ...map.session, prompts, goal, goalSource: 'prompt' } }
     }
 
     case 'goal': {
@@ -166,21 +195,46 @@ export function reduce(map: SessionMap, action: MapAction): SessionMap {
     case 'note':
       return { ...map, session: { ...map.session, note: action.text.trim() } }
 
-    case 'busy':
-      return { ...map, session: { ...map.session, busy: action.busy } }
+    case 'busy': {
+      const spans = map.session.busySpans
+      const last = spans[spans.length - 1]
+      const openSpan = last !== undefined && last.to === undefined ? last : undefined
+      let next: BusySpan[] = spans
+      if (action.busy && openSpan === undefined) next = [...spans, { from: action.at }]
+      if (!action.busy && openSpan !== undefined) {
+        next = [...spans.slice(0, -1), { from: openSpan.from, to: Math.max(action.at, openSpan.from) }]
+      }
+      return {
+        ...map,
+        session: { ...map.session, busy: action.busy, busySpans: keepLast(next, MAX_BUSY_SPANS) },
+      }
+    }
 
     case 'tool': {
+      const tick: FlowTick = { at: action.at, text: clip(action.summary, MAX_TICK_TEXT) }
       if (action.agentId !== undefined) {
         const agentId = action.agentId
         if (!map.agents.some((a) => a.id === agentId)) return map
         const agents = map.agents.map((a) =>
-          a.id === agentId ? { ...a, lastTool: action.summary, toolCount: a.toolCount + 1 } : a,
+          a.id === agentId
+            ? {
+                ...a,
+                lastTool: action.summary,
+                toolCount: a.toolCount + 1,
+                ticks: keepLast([...a.ticks, tick], MAX_AGENT_TICKS),
+              }
+            : a,
         )
         return { ...map, agents }
       }
       return {
         ...map,
-        session: { ...map.session, lastTool: action.summary, toolCount: map.session.toolCount + 1 },
+        session: {
+          ...map.session,
+          lastTool: action.summary,
+          toolCount: map.session.toolCount + 1,
+          ticks: keepLast([...map.session.ticks, tick], MAX_SESSION_TICKS),
+        },
       }
     }
 
@@ -234,6 +288,7 @@ export function reduce(map: SessionMap, action: MapAction): SessionMap {
         status: 'running',
         startedAt: action.at,
         toolCount: 0,
+        ticks: [],
       }
       if (action.parentId !== undefined) agent.parentId = action.parentId
       return { ...map, agents: capAgents([...map.agents, agent]) }

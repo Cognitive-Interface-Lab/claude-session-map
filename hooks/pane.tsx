@@ -9,6 +9,7 @@ import {
   currentMapFile,
   getExtras,
   getMap,
+  getNow,
   getView,
   messageAgent,
   openDrawio,
@@ -17,6 +18,9 @@ import {
   setNote,
   updateView,
 } from './controller'
+import { layoutFlow, pictureFlowOptions, textFlowOptions } from './flow'
+import { flowSvg } from './flowsvg'
+import { flowText } from './flowtext'
 import { agentNodeId, layoutSession, withPersonShapes } from './layout'
 import { outline } from './outline'
 import type { OutlineLine } from './outline'
@@ -30,6 +34,8 @@ const PAN_SHARE = 0.15
 const ZOOM_STEP = 1.25
 const ZOOM_MIN = 0.25
 const ZOOM_MAX = 4
+const FLOW_ALT_COLUMNS = 100
+const MAP_SVG = { maxChars: 131072, title: 'Session map', motion: true }
 const AGENT_PREFIX = agentNodeId('')
 
 function statusMark(status: LayoutNode['status']): string {
@@ -67,31 +73,58 @@ export function registerPane(on: On): void {
       collapsed: view.collapsed,
       extras,
     })
+    const flowMode = view.mode === 'flow'
+    const now = flowMode ? await getNow($) : 0
+    const flowPicture = flowMode ? layoutFlow(sessionMap, now, pictureFlowOptions(view.collapsed)) : undefined
+    const goalLine = lines.find((line) => line.text.startsWith('◎ Goal'))
+    const planLine = lines.find((line) => line.text.startsWith('Plan'))
+    const flowHead = [goalLine, planLine].filter((line): line is OutlineLine => line !== undefined)
+    const terminalRows: OutlineLine[] = flowMode
+      ? [
+          ...flowHead,
+          ...flowText(
+            layoutFlow(sessionMap, now, textFlowOptions(view.collapsed, e.props.bodyColumns)),
+            e.props.bodyColumns,
+          ),
+        ]
+      : lines
     const selected = view.selected
     const selectedNode = layout.nodes.find((n) => n.id === selected)
 
+    const panW = flowPicture === undefined ? layout.width : flowPicture.width + 200
+    const panH = flowPicture === undefined ? layout.height : flowPicture.height + 8
     const panBy = async (dx: number, dy: number): Promise<void> => {
       await updateView($, (v) => ({
         ...v,
-        panX: Math.max(0, v.panX + (dx * PAN_SHARE * layout.width) / v.zoom),
-        panY: Math.max(0, v.panY + (dy * PAN_SHARE * layout.height) / v.zoom),
+        panX: Math.max(0, v.panX + (dx * PAN_SHARE * panW) / v.zoom),
+        panY: Math.max(0, v.panY + (dy * PAN_SHARE * panH) / v.zoom),
       }))
     }
 
     const mapView =
       Svg === undefined
-        ? lines.map((line, i) => (
+        ? terminalRows.map((line, i) => (
             <Text key={`outline-${i}`} color={toneColor(line.tone)} dimColor={line.tone === 'dim'}>
               {line.text}
             </Text>
           ))
-        : (
-            <Svg
-              source={toSvg(layout, view, { maxChars: 131072, title: 'Session map', motion: true })}
-              alt={lines.map((line) => line.text).join('\n')}
-              isInteractive
-            />
-          )
+        : flowPicture !== undefined
+          ? (
+              <Svg
+                source={flowSvg(flowPicture, view, MAP_SVG)}
+                alt={flowText(layoutFlow(sessionMap, now, textFlowOptions(view.collapsed, FLOW_ALT_COLUMNS)), FLOW_ALT_COLUMNS)
+                  .map((line) => line.text)
+                  .join('\n')}
+                isInteractive
+              />
+            )
+          : (
+              <Svg
+                source={toSvg(layout, view, MAP_SVG)}
+                alt={lines.map((line) => line.text).join('\n')}
+                isInteractive
+              />
+            )
 
     const zoomButtons =
       Svg === undefined
@@ -219,6 +252,13 @@ export function registerPane(on: On): void {
         <Text bold>{`${sessionMap.session.name || 'Session'} · ${sessionMap.session.busy ? 'working' : 'idle'}`}</Text>
         {mapView}
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          <Button
+            key="mode-toggle"
+            label={view.mode === 'flow' ? 'Show tree' : 'Show flow'}
+            onPress={async () => {
+              await updateView($, (v) => ({ ...v, mode: v.mode === 'flow' ? 'tree' : 'flow' }))
+            }}
+          />
           {zoomButtons}
           {collapseButton}
           <Button
