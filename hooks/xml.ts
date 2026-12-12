@@ -29,6 +29,8 @@ export function escapeAttr(s: string): string {
 
 /** Named entities amp lt gt quot apos nbsp, and numeric &#NN; / &#xHH; (unknown entities left as they are). */
 export function decodeEntities(s: string): string {
+  // Every entity starts with '&'; most attribute values have none, and the regex scan is the cost on the rewrite path.
+  if (s.indexOf('&') < 0) return s;
   return s.replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z]+);/g, (whole: string, body: string) => {
     if (body.startsWith('#')) {
       const hex = body[1] === 'x' || body[1] === 'X';
@@ -64,18 +66,26 @@ type Tag = {
   end: number;
 };
 
-const NAME_CHAR = /[A-Za-z0-9_:.-]/;
-const WS_CHAR = /[ \t\r\n]/;
+// Character-code tests, not regexes: these run once per character of every tag, and a regex call per character dominated the rewrite.
+/** [A-Za-z0-9_:.-] */
+function isNameCode(c: number): boolean {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 58 || c === 46 || c === 45;
+}
+
+/** [ \t\r\n] */
+function isWsCode(c: number): boolean {
+  return c === 32 || c === 9 || c === 13 || c === 10;
+}
 
 function readName(xml: string, pos: number): { name: string; after: number } {
   let j = pos;
-  while (j < xml.length && NAME_CHAR.test(xml.charAt(j))) j++;
+  while (j < xml.length && isNameCode(xml.charCodeAt(j))) j++;
   return { name: xml.slice(pos, j), after: j };
 }
 
 function skipWs(xml: string, pos: number): number {
   let j = pos;
-  while (j < xml.length && WS_CHAR.test(xml.charAt(j))) j++;
+  while (j < xml.length && isWsCode(xml.charCodeAt(j))) j++;
   return j;
 }
 
@@ -205,4 +215,58 @@ export function diagramModel(diagram: XmlElement): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * The children of the first <root> inside the first <mxGraphModel> child of a <diagram>, read in one pass. Same answer as
+ * diagramModel → childElements(model, 'mxGraphModel') → find root → childElements(root, 'root'), including null (no root)
+ * and [] (root self-closing). undefined when that chain would not read the page's own <mxGraphModel> (malformed page,
+ * no such child, or compressed content): the caller then runs the chain. Offsets are relative to the root element, as they are there.
+ */
+export function diagramRootChildren(diagram: XmlElement): XmlElement[] | null | undefined {
+  const xml = diagram.raw;
+  try {
+    const head = nextTag(xml, 0);
+    if (!head || head.kind !== 'start' || head.name !== 'diagram' || head.selfClosing) return undefined;
+
+    const open: Tag[] = [];
+    let model: Tag | null = null; // the first child of the diagram named mxGraphModel
+    let root: Tag | null = null; // the first child of that model named root
+    const cells: XmlElement[] = [];
+    let pos = head.end;
+    for (;;) {
+      const t = nextTag(xml, pos);
+      if (!t) return undefined;
+      pos = t.end;
+
+      if (t.kind === 'start') {
+        if (open.length === 0 && model === null && t.name === 'mxGraphModel') model = t;
+        if (open.length === 1 && open[0] === model && root === null && t.name === 'root') root = t;
+        const inRoot = open.length === 2 && open[0] === model && open[1] === root;
+        if (t.selfClosing) {
+          if (inRoot) cells.push({ name: t.name, attrs: t.attrs, raw: xml.slice(t.start, t.end), inner: '', start: t.start, end: t.end });
+        } else {
+          open.push(t);
+        }
+        continue;
+      }
+
+      const top = open.pop();
+      if (!top) return t.name === 'diagram' ? finishRoot(model, root, cells) : undefined;
+      if (t.name !== top.name) return undefined;
+      if (open.length === 2 && open[0] === model && open[1] === root) {
+        cells.push({ name: top.name, attrs: top.attrs, raw: xml.slice(top.start, t.end), inner: xml.slice(top.end, t.start), start: top.start, end: t.end });
+      }
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+function finishRoot(model: Tag | null, root: Tag | null, cells: XmlElement[]): XmlElement[] | null | undefined {
+  if (model === null) return undefined;
+  if (root === null) return null;
+  if (root.selfClosing) return [];
+  const base = root.start;
+  return cells.map((el) => ({ ...el, start: el.start - base, end: el.end - base }));
 }

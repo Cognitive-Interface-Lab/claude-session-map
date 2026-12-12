@@ -2,7 +2,7 @@
 
 import type { DrawioPage, Layout, LayoutEdge, LayoutNode, PersonShapes, UserCells } from '../types'
 import { styleFor } from './palette'
-import { childElements, diagramModel, escapeAttr, stripHtml } from './xml'
+import { childElements, diagramModel, diagramRootChildren, escapeAttr, stripHtml } from './xml'
 import type { XmlElement } from './xml'
 
 export const MAP_DIAGRAM_ID = 'cc-map'
@@ -119,6 +119,8 @@ function renameUnread(raw: string, id: string): string {
 
 /** Children of the page's root element, or null when the page does not decode to a model with a root. */
 function rootCells(page: XmlElement): XmlElement[] | null {
+  const direct = diagramRootChildren(page)
+  if (direct !== undefined) return direct
   const model = diagramModel(page)
   if (model === null) return null
   const root = childElements(model, 'mxGraphModel').find((el) => el.name === 'root')
