@@ -850,3 +850,81 @@ test('in the flow view a lane\'s node button shows the same details as in the tr
   expect(String((await ui.find({ type: 'Markdown' }))?.props.text)).toBe(flowDetails)
   await ui.unmount()
 })
+
+// ---------------------------------------------------------------- a map an earlier build stored
+
+// What an earlier build left in $.state under the current shape tag: a map without session.prompts,
+// session.busySpans, session.ticks and without the agents' ticks. The kit holds `$.state`; the test
+// answers the first read of the map with this value and lets the engine's own bottom hold what is written next.
+// A minute before the mocked clock's start, so the timeline spans a realistic stretch.
+const T0 = 1_700_000_000_000 - 60_000
+type StoredMap = { shape: string; value: Record<string, unknown> }
+const OLD_MAP: StoredMap = {
+  shape: 'map-2',
+  value: {
+    v: 1,
+    session: { id: SID, name: 'Map work', cwd: '/home/t/proj', startedAt: T0, goal: '', goalSource: 'none', note: '', busy: false, toolCount: 0 },
+    tasks: [],
+    agents: [{ id: 'old1', type: 'Explore', description: 'earlier agent', status: 'completed', startedAt: T0, endedAt: T0 + 1000, toolCount: 0 }],
+    updatedAt: T0,
+  },
+}
+
+function seedOldMap(on: On): { written: () => unknown } {
+  let seeded = true
+  let last: unknown
+  const isMap = (e: { plugin: string; key: string }) => e.plugin === 'session-map' && e.key === 'map'
+  // Until a write lands the stored value is the old one, at the version the engine's bottom reports
+  // so that the mod's first compare-and-set lands there; from then on reads come from the bottom.
+  on('state.get', async (_, e, next) => {
+    const held = await next(e)
+    if (!(seeded && isMap(e)) || 'deny' in held) return held
+    return { value: { value: OLD_MAP, version: held.value.version } }
+  })
+  on('state.set', async (_, e, next) => {
+    const res = await next(e)
+    if (isMap(e) && 'value' in res && res.value?.isSet === true) {
+      seeded = false
+      last = e.value
+    }
+    return res
+  })
+  return { written: () => last }
+}
+
+// Narrowing the last value written under the map key (a shape-tagged map) without a cast.
+function mapOf(v: unknown): { prompts: unknown; busySpans: unknown; ticks: unknown; agents: unknown } {
+  const tagged = v as { value?: { session?: Record<string, unknown>; agents?: unknown } } | undefined
+  const session = tagged?.value?.session
+  if (session === undefined) throw new Error('expected a shape-tagged map to have been written')
+  return { prompts: session.prompts, busySpans: session.busySpans, ticks: session.ticks, agents: tagged?.value?.agents }
+}
+
+test('a map stored without the timeline arrays still takes a prompt, a turn and a tool call, and draws', async ($, on) => {
+  const seed = seedOldMap(on)
+  rig(on, $)
+  await $.session.start({ cwd: '/home/t/proj', surface: 'desktop', isInteractive: true })
+
+  // None of these raises: a hook that throws rejects its call.
+  await $.prompt.submit(submit('Fix the login bug'))
+  await $.turn.start({ text: 'Fix the login bug', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'npm test' })
+  await $.agent.spawn(spawnInput('find callers', 'Explore', 'u1'))
+  await $.agent.report({ agentId: 'a1', subagentType: 'Explore', status: 'completed', text: 'done', provider: BUILTIN })
+  await $.turn.complete(DONE('t1'))
+
+  const kept = mapOf(seed.written())
+  expect(kept.prompts).toEqual([expect.objectContaining({ text: 'Fix the login bug' })])
+  expect(kept.busySpans).toEqual([expect.objectContaining({ to: expect.any(Number) })])
+  expect(kept.ticks).toEqual(expect.arrayContaining([expect.objectContaining({ text: 'Bash: npm test' })]))
+  expect(kept.agents).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'old1', ticks: [] })]))
+
+  for (const surface of SURFACES) {
+    // The timeline is the view the pane opens on.
+    const ui = await mount($, surface)
+    if (surface === 'desktop') expect(await ui.find({ type: 'Svg' })).toBeDefined()
+    else expect((await ui.findAll({ type: 'Text' })).length).toBeGreaterThan(1)
+    expect(await words(ui)).toContain('Map work')
+    await ui.unmount()
+  }
+})

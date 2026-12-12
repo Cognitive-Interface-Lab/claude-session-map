@@ -36,6 +36,32 @@ export function emptyMap(): SessionMap {
   }
 }
 
+// Values stored by earlier builds may lack fields this build reads (session.prompts, session.busySpans,
+// session.ticks, each agent's ticks, agents). Every stored map is read through here so the reducer and the
+// layout can rely on the arrays. Returns the same object when nothing was missing; never mutates its input.
+export function normalizeMap(map: SessionMap): SessionMap {
+  const session = map.session
+  const prompts = Array.isArray(session.prompts) ? session.prompts : []
+  const busySpans = Array.isArray(session.busySpans) ? session.busySpans : []
+  const ticks = Array.isArray(session.ticks) ? session.ticks : []
+  const sessionChanged = prompts !== session.prompts || busySpans !== session.busySpans || ticks !== session.ticks
+
+  const agentsIn: MapAgent[] = Array.isArray(map.agents) ? map.agents : []
+  let agentsChanged = !Array.isArray(map.agents)
+  const agents: MapAgent[] = agentsIn.map((a) => {
+    if (Array.isArray(a.ticks)) return a
+    agentsChanged = true
+    return { ...a, ticks: [] }
+  })
+
+  if (!sessionChanged && !agentsChanged) return map
+  return {
+    ...map,
+    session: sessionChanged ? { ...session, prompts, busySpans, ticks } : session,
+    agents: agentsChanged ? agents : map.agents,
+  }
+}
+
 function collapse(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }

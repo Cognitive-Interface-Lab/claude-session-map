@@ -35,6 +35,7 @@ export function pictureFlowOptions(collapsed: readonly string[]): FlowOptions {
     minBar: 3,
     foldIdleMs: 120000,
     minSpanMs: 60000,
+    laneBudget: 16,
   }
 }
 
@@ -52,6 +53,7 @@ export function textFlowOptions(collapsed: readonly string[], columns: number): 
     minBar: 1,
     foldIdleMs: 120000,
     minSpanMs: 60000,
+    laneBudget: 16,
   }
 }
 
@@ -134,8 +136,29 @@ export function layoutFlow(map: SessionMap, now: number, opts: FlowOptions): Flo
   const countDescendants = (id: string): number =>
     childrenOf(id).reduce((n, c) => n + 1 + countDescendants(c.id), 0)
 
-  // Lanes: the session first, then agents depth-first.
+  // Fold: when more agent lanes would show than laneBudget, whole finished root subtrees fold into one
+  // summary lane, oldest first (by the subtree's latest end, then the root's start and id).
   const sessionCollapsed = collapsed.has(SESSION_LANE)
+  const subtreeOf = (agent: MapAgent): MapAgent[] => [agent, ...childrenOf(agent.id).flatMap(subtreeOf)]
+  const visibleLanesOf = (agent: MapAgent): number =>
+    1 + (collapsed.has(agentNodeId(agent.id)) ? 0 : childrenOf(agent.id).reduce((n, c) => n + visibleLanesOf(c), 0))
+  const latestEnd = (root: MapAgent): number =>
+    subtreeOf(root).reduce((m, a) => Math.max(m, a.endedAt ?? a.startedAt), -Infinity)
+  const foldable = roots
+    .filter((r) => subtreeOf(r).every((a) => a.status !== 'running'))
+    .sort((a, b) => latestEnd(a) - latestEnd(b) || byStartThenId(a, b))
+  const folded: MapAgent[] = []
+  const foldedRootIds = new Set<string>()
+  let shown = sessionCollapsed ? 0 : roots.reduce((n, r) => n + visibleLanesOf(r), 0)
+  for (const root of foldable) {
+    if (shown <= opts.laneBudget) break
+    shown -= visibleLanesOf(root)
+    foldedRootIds.add(root.id)
+    folded.push(...subtreeOf(root))
+  }
+
+  // Lanes: the session first, then the summary of folded agents, then agents depth-first.
+  const EARLIER_LANE = 'cc-flow-earlier'
   const lanes: FlowLane[] = []
   const visible: Visible[] = []
   const turnCount = session.busySpans.length
@@ -159,6 +182,26 @@ export function layoutFlow(map: SessionMap, now: number, opts: FlowOptions): Flo
     tooltip: sessionTooltip,
     hidden: sessionCollapsed ? map.agents.length : 0,
   })
+  if (folded.length > 0) {
+    const tally = [
+      { mark: '✓', n: folded.filter((a) => a.status === 'completed').length },
+      { mark: '✗', n: folded.filter((a) => a.status === 'failed').length },
+      { mark: '■', n: folded.filter((a) => a.status === 'stopped').length },
+    ].filter((t) => t.n > 0)
+    const counts = tally.map((t) => `${t.mark} ${t.n}`).join(' ')
+    const n = folded.length
+    lanes.push({
+      id: EARLIER_LANE,
+      label: `${n} earlier ${n === 1 ? 'agent' : 'agents'}`,
+      sublabel: counts,
+      depth: 1,
+      status: 'completed',
+      y: 0,
+      h: 0,
+      tooltip: `${n} earlier agents folded to keep the timeline short: ${counts}. The tree view lists them all.`,
+      hidden: 0,
+    })
+  }
 
   const walk = (agent: MapAgent, depth: number, parentLane: string): void => {
     const laneId = agentNodeId(agent.id)
@@ -189,7 +232,7 @@ export function layoutFlow(map: SessionMap, now: number, opts: FlowOptions): Flo
     visible.push({ agent, laneId, parentLane })
     if (!isCollapsed) for (const child of childrenOf(agent.id)) walk(child, depth + 1, laneId)
   }
-  if (!sessionCollapsed) for (const root of roots) walk(root, 1, SESSION_LANE)
+  if (!sessionCollapsed) for (const root of roots) if (!foldedRootIds.has(root.id)) walk(root, 1, SESSION_LANE)
 
   const placedLanes: FlowLane[] = lanes.map((lane, i) => ({
     ...lane,
@@ -234,7 +277,6 @@ export function layoutFlow(map: SessionMap, now: number, opts: FlowOptions): Flo
     }
     return x + (tc - pos) * scale
   }
-  const inFold = (t: number): boolean => folds.some((f) => t > f.start && t < f.end)
 
   // Bars: session turns, then the visible agents' runs.
   const bars: FlowBar[] = []
@@ -269,6 +311,19 @@ export function layoutFlow(map: SessionMap, now: number, opts: FlowOptions): Flo
       running,
       tooltip: `${a.type}\n${range}\nfor ${formatElapsed(span.end - span.start)}`,
       ...(endLabel !== undefined ? { endLabel } : {}),
+    })
+  }
+  // One bar per folded agent on the summary lane: its own status, no end label.
+  for (const a of folded) {
+    const span = spanOf(a.startedAt, a.endedAt)
+    const range = `from ${elapsed(span.start)} to ${elapsed(span.end)}`
+    addBar({
+      lane: EARLIER_LANE,
+      x: xAt(span.start),
+      w: Math.max(opts.minBar, xAt(span.end) - xAt(span.start)),
+      status: a.status,
+      running: false,
+      tooltip: `${a.type}\n${range}\nfor ${formatElapsed(span.end - span.start)}`,
     })
   }
 
@@ -314,13 +369,28 @@ export function layoutFlow(map: SessionMap, now: number, opts: FlowOptions): Flo
   const stepMs = stepMin * MINUTE
   const times: FlowTime[] = []
   let prevX = -Infinity
-  for (let at = 0; at <= tEnd - t0; at += stepMs) {
+  // The end of the fold holding t (or t itself when t is not folded). A fold can span decades,
+  // so a step inside it jumps straight past it instead of visiting every step: the same steps
+  // are skipped, only the iteration count changes.
+  const endOfFoldAt = (t: number): number =>
+    folds.reduce((end, f) => (t > f.start && t < f.end ? Math.max(end, f.end) : end), t)
+  let at = 0
+  while (at <= tEnd - t0) {
     const t = t0 + at
-    if (inFold(t)) continue
+    const foldEnd = endOfFoldAt(t)
+    if (foldEnd > t) {
+      // First step at or after the fold's end, counted from t0 as above.
+      const gap = foldEnd - t0
+      const rem = gap % stepMs
+      at = rem === 0 ? gap : gap - rem + stepMs
+      continue
+    }
     const x = xAt(t)
-    if (x - prevX < spacing) continue
-    times.push({ x, label: formatElapsed(at) })
-    prevX = x
+    if (x - prevX >= spacing) {
+      times.push({ x, label: formatElapsed(at) })
+      prevX = x
+    }
+    at += stepMs
   }
 
   const gaps: FlowGap[] = folds.map((f) => ({

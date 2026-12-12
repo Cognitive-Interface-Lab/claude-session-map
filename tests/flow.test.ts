@@ -53,12 +53,13 @@ test('formatElapsed: minutes, hours, floors', () => {
 
 test('pictureFlowOptions and textFlowOptions follow the contract', () => {
   expect(pictureFlowOptions(['x'])).toEqual({
-    collapsed: ['x'], labelWidth: 240, trackWidth: 900, laneHeight: 30, axisHeight: 28, gapWidth: 28, minBar: 3, foldIdleMs: 120000, minSpanMs: 60000,
+    collapsed: ['x'], labelWidth: 240, trackWidth: 900, laneHeight: 30, axisHeight: 28, gapWidth: 28, minBar: 3, foldIdleMs: 120000, minSpanMs: 60000, laneBudget: 16,
   })
   const t = textFlowOptions([], 100)
   expect(t.labelWidth).toBe(28) // round(30) clamped to 28
   expect(t.trackWidth).toBe(100 - 28 - 1 - 20) // endRoom round(20) leaves room for a report after the track
   expect([t.laneHeight, t.axisHeight, t.gapWidth, t.minBar, t.foldIdleMs, t.minSpanMs]).toEqual([1, 1, 1, 1, 120000, 60000])
+  expect(t.laneBudget).toBe(16)
   const narrow = textFlowOptions([], 20)
   expect(narrow.labelWidth).toBe(14) // round(6) clamped up
   expect(narrow.trackWidth).toBe(10) // max(10, 20 - 14 - 1 - 8)
@@ -546,5 +547,301 @@ test('flowText: generative, no line exceeds columns across widths 30-140 with lo
     m.session.busySpans = [{ from: T0, to: T0 + 2 * MIN }, { from: T0 + 30 * MIN }]
     const f = layoutFlow(m, T0 + 40 * MIN, textFlowOptions([], cols))
     for (const l of flowText(f, cols)) expect([cols, l.text.length <= cols]).toEqual([cols, true])
+  }
+})
+
+// --- lane budget: old finished work folds into one lane ---
+
+const EARLIER = 'cc-flow-earlier'
+const NOW_B = T0 + 60 * MIN
+const inf = (): FlowOptions => ({ ...pictureFlowOptions([]), laneBudget: Number.POSITIVE_INFINITY })
+const withBudget = (n: number): FlowOptions => ({ ...pictureFlowOptions([]), laneBudget: n })
+const agentLanes = (f: FlowLayout): FlowLane[] => f.lanes.filter((l) => l.id !== 'cc-session' && l.id !== EARLIER)
+const pad = (i: number): string => String(i).padStart(2, '0')
+
+// 20 finished roots r00..r19 ending in reverse id order (r19 ended first), plus one running root.
+function manyRoots(): SessionMap {
+  const agents: MapAgent[] = []
+  for (let i = 0; i < 20; i++) {
+    const status = i === 19 ? 'failed' : i === 17 ? 'stopped' : 'completed'
+    agents.push(agent(`r${pad(i)}`, {
+      status, startedAt: T0 + MIN, endedAt: T0 + (40 - i) * MIN,
+      ticks: [{ at: T0 + 2 * MIN, text: 'Bash: x' }], report: 'done\nmore',
+    }))
+  }
+  agents.push(agent('live', { startedAt: T0 + 5 * MIN }))
+  return base(agents)
+}
+
+test('laneBudget: 20 finished + 1 running at budget 16 folds the 5 oldest-ended into one lane', () => {
+  const f = layoutFlow(manyRoots(), NOW_B, withBudget(16))
+  expect(f.lanes.map((l) => l.id).slice(0, 2)).toEqual(['cc-session', EARLIER])
+  const foldedIds = ['r19', 'r18', 'r17', 'r16', 'r15']
+  for (const id of foldedIds) expect(f.lanes.some((l) => l.id === agentNodeId(id))).toBe(false)
+  expect(agentLanes(f).length).toBe(16)
+  const lane = laneOf(f, EARLIER)
+  expect(lane.depth).toBe(1)
+  expect(lane.label).toBe('5 earlier agents')
+  expect(lane.sublabel).toBe('✓ 3 ✗ 1 ■ 1')
+  expect(lane.status).toBe('completed')
+  expect(lane.hidden).toBe(0)
+  expect(lane.tooltip).toContain('The tree view lists them all.')
+  f.lanes.forEach((l, i) => expect(near(l.y, OPTS.axisHeight + i * OPTS.laneHeight)).toBe(true))
+  const bars = barsOf(f, EARLIER)
+  expect(bars.length).toBe(5)
+  expect(bars.map((b) => b.status).sort()).toEqual(['completed', 'completed', 'completed', 'failed', 'stopped'])
+  for (const b of bars) {
+    expect(b.running).toBe(false)
+    expect(b.endLabel).toBeUndefined()
+    expect(b.id.startsWith('cc-flow-')).toBe(true)
+  }
+  expect(new Set(f.bars.map((b) => b.id)).size).toBe(f.bars.length)
+  // no marks or links reference a folded agent's lane
+  const gone = new Set(foldedIds.map(agentNodeId))
+  expect(f.marks.filter((k) => gone.has(k.lane))).toEqual([])
+  expect(f.links.filter((k) => gone.has(k.from) || gone.has(k.to))).toEqual([])
+  expect(f.marks.some((k) => k.lane === EARLIER)).toBe(false)
+  expect(f.links.some((k) => k.from === EARLIER || k.to === EARLIER)).toBe(false)
+})
+
+test('laneBudget: the axis, idle folds, nowX and times match the unbudgeted layout', () => {
+  const m = manyRoots()
+  m.session.busySpans = [{ from: T0, to: T0 + 3 * MIN }]
+  m.agents.push(agent('late', { startedAt: T0 + 50 * MIN, endedAt: T0 + 51 * MIN, status: 'completed' }))
+  const a = layoutFlow(m, NOW_B, withBudget(16))
+  const b = layoutFlow(m, NOW_B, inf())
+  expect(a.lanes.some((l) => l.id === EARLIER)).toBe(true)
+  expect(a.nowX).toBe(b.nowX)
+  expect(a.times).toEqual(b.times)
+  expect(a.gaps).toEqual(b.gaps)
+  expect(a.trackX).toBe(b.trackX)
+  expect(a.width).toBe(b.width)
+})
+
+test('laneBudget: Infinity never folds; nothing to fold equals the Infinity layout', () => {
+  const f = layoutFlow(manyRoots(), NOW_B, inf())
+  expect(f.lanes.some((l) => l.id === EARLIER)).toBe(false)
+  expect(agentLanes(f).length).toBe(21)
+  // only running agents: budget 1 cannot fold anything
+  const m = base([agent('a', { startedAt: T0 }), agent('b', { startedAt: T0 + MIN }), agent('c', { parentId: 'a', startedAt: T0 + MIN })])
+  const tight = layoutFlow(m, NOW_B, withBudget(1))
+  expect(tight.lanes.some((l) => l.id === EARLIER)).toBe(false)
+  expect(tight.lanes).toEqual(layoutFlow(m, NOW_B, inf()).lanes)
+  expect(tight.bars).toEqual(layoutFlow(m, NOW_B, inf()).bars)
+})
+
+test('laneBudget: a subtree with a running child never folds, even when old', () => {
+  const m = base([
+    agent('old', { status: 'completed', startedAt: T0, endedAt: T0 + MIN }),
+    agent('oldkid', { parentId: 'old', status: 'running', startedAt: T0 + 30 * MIN }),
+    agent('fin1', { status: 'completed', startedAt: T0 + 10 * MIN, endedAt: T0 + 12 * MIN }),
+    agent('fin2', { status: 'completed', startedAt: T0 + 11 * MIN, endedAt: T0 + 13 * MIN }),
+  ])
+  const f = layoutFlow(m, NOW_B, withBudget(0))
+  expect(f.lanes.some((l) => l.id === agentNodeId('old'))).toBe(true)
+  expect(f.lanes.some((l) => l.id === agentNodeId('oldkid'))).toBe(true)
+  expect(f.lanes.some((l) => l.id === agentNodeId('fin1'))).toBe(false)
+  expect(laneOf(f, EARLIER).label).toBe('2 earlier agents')
+  expect(laneOf(f, EARLIER).sublabel).toBe('✓ 2')
+})
+
+test('laneBudget: a finished nested subtree folds whole; n = 1 label is singular', () => {
+  const m = base([
+    agent('p', { status: 'completed', startedAt: T0, endedAt: T0 + 5 * MIN }),
+    agent('c', { parentId: 'p', status: 'failed', startedAt: T0 + MIN, endedAt: T0 + 2 * MIN }),
+    agent('gc', { parentId: 'c', status: 'stopped', startedAt: T0 + MIN, endedAt: T0 + 2 * MIN }),
+    agent('live', { startedAt: T0 + 6 * MIN }),
+  ])
+  const f = layoutFlow(m, NOW_B, withBudget(1))
+  for (const id of ['p', 'c', 'gc']) expect(f.lanes.some((l) => l.id === agentNodeId(id))).toBe(false)
+  expect(laneOf(f, EARLIER).label).toBe('3 earlier agents')
+  expect(laneOf(f, EARLIER).sublabel).toBe('✓ 1 ✗ 1 ■ 1')
+  expect(barsOf(f, EARLIER).length).toBe(3)
+  const one = layoutFlow(base([
+    agent('x', { status: 'stopped', startedAt: T0, endedAt: T0 + MIN }),
+    agent('live', { startedAt: T0 + 2 * MIN }),
+  ]), NOW_B, withBudget(1))
+  expect(laneOf(one, EARLIER).label).toBe('1 earlier agent')
+  expect(laneOf(one, EARLIER).sublabel).toBe('■ 1')
+})
+
+test('laneBudget: ties on the latest end fold by root start then id; unknown parent is a root', () => {
+  const m = base([
+    agent('b', { status: 'completed', startedAt: T0 + 2 * MIN, endedAt: T0 + 9 * MIN }),
+    agent('a', { status: 'completed', startedAt: T0 + 2 * MIN, endedAt: T0 + 9 * MIN }),
+    agent('z', { status: 'completed', startedAt: T0 + MIN, endedAt: T0 + 9 * MIN }),
+    agent('g', { parentId: 'ghost', status: 'completed', startedAt: T0 + 3 * MIN, endedAt: T0 + 9 * MIN }),
+  ])
+  const f = layoutFlow(m, NOW_B, withBudget(2))
+  // fold order: z (earliest start), a, b, g -> z and a fold, b and g stay
+  expect(agentLanes(f).map((l) => l.id)).toEqual([agentNodeId('b'), agentNodeId('g')])
+  expect(laneOf(f, EARLIER).label).toBe('2 earlier agents')
+})
+
+test('laneBudget: generative, budget holds unless all remaining subtrees run; every agent is a lane or a folded bar once', () => {
+  for (let seed = 1; seed <= 80; seed++) {
+    const r = rng(seed)
+    const n = Math.floor(r() * 40)
+    const agents: MapAgent[] = []
+    for (let i = 0; i < n; i++) {
+      const roll = r()
+      const parentId = i > 0 && roll < 0.55 ? `g${Math.floor(r() * i)}` : roll > 0.95 ? 'ghost' : undefined
+      const st = r()
+      const status = st < 0.2 ? 'running' : st < 0.6 ? 'completed' : st < 0.8 ? 'failed' : 'stopped'
+      const startedAt = T0 + Math.floor(r() * 30) * MIN
+      agents.push(agent(`g${i}`, {
+        ...(parentId !== undefined ? { parentId } : {}), status, startedAt,
+        ...(status !== 'running' ? { endedAt: startedAt + Math.floor(r() * 20) * MIN } : {}),
+        ticks: [{ at: startedAt, text: 'Bash: x' }],
+      }))
+    }
+    const budget = Math.floor(r() * 31)
+    const f = layoutFlow(base(agents), NOW_B, withBudget(budget))
+    const ctx = `seed ${seed} budget ${budget}`
+    const byId = new Map(agents.map((a) => [a.id, a]))
+    const rootOf = (a: MapAgent): MapAgent => {
+      const p = a.parentId !== undefined ? byId.get(a.parentId) : undefined
+      return p === undefined ? a : rootOf(p)
+    }
+    const hasLane = (a: MapAgent): boolean => f.lanes.some((l) => l.id === agentNodeId(a.id))
+    const earlierBars = barsOf(f, EARLIER)
+    const foldedAgents = agents.filter((a) => !hasLane(a))
+    // every agent is a lane or a bar on the earlier lane, exactly once
+    expect([ctx, earlierBars.length]).toEqual([ctx, foldedAgents.length])
+    expect([ctx, f.lanes.some((l) => l.id === EARLIER)]).toEqual([ctx, foldedAgents.length > 0])
+    // a subtree folds whole: all lanes or none
+    for (const a of agents) expect([ctx, a.id, hasLane(a)]).toEqual([ctx, a.id, hasLane(rootOf(a))])
+    // a folded agent has no mark or link
+    const goneIds = new Set(foldedAgents.map((a) => agentNodeId(a.id)))
+    expect([ctx, f.marks.filter((k) => goneIds.has(k.lane)).length]).toEqual([ctx, 0])
+    expect([ctx, f.links.filter((k) => goneIds.has(k.from) || goneIds.has(k.to)).length]).toEqual([ctx, 0])
+    // a subtree with a running agent never folds
+    for (const a of foldedAgents) {
+      const root = rootOf(a)
+      expect([ctx, a.id, agents.filter((x) => rootOf(x) === root).every((x) => x.status !== 'running')]).toEqual([ctx, a.id, true])
+    }
+    // budget holds unless every remaining subtree has a running agent
+    if (agentLanes(f).length > budget) {
+      const remaining = new Set(agents.filter(hasLane).map(rootOf))
+      for (const root of remaining) {
+        expect([ctx, root.id, agents.some((x) => rootOf(x) === root && x.status === 'running')]).toEqual([ctx, root.id, true])
+      }
+    }
+    // the axis does not depend on the budget
+    const inf2 = layoutFlow(base(agents), NOW_B, inf())
+    expect([ctx, f.nowX, f.times, f.gaps]).toEqual([ctx, inf2.nowX, inf2.times, inf2.gaps])
+  }
+})
+
+// --- time axis across enormous folds ---
+
+const NOW_REAL = Date.UTC(2026, 11, 12)
+
+// A session whose startedAt is near the epoch while all activity is at real time: the lead-in is one fold of ~55 years.
+function epochMap(): SessionMap {
+  const m = emptyMap()
+  m.session = {
+    ...m.session, id: 's1', name: 'main', goal: 'ship it', startedAt: 1, busy: true,
+    busySpans: [{ from: NOW_REAL - 30 * MIN, to: NOW_REAL - 20 * MIN }, { from: NOW_REAL - 19 * MIN }],
+  }
+  m.agents = [agent('a1', { startedAt: NOW_REAL - 5 * MIN })]
+  return m
+}
+
+function timed<T>(fn: () => T): { out: T; ms: number } {
+  const t = Date.now()
+  const out = fn()
+  return { out, ms: Date.now() - t }
+}
+
+for (const [name, o] of [['picture', pictureFlowOptions([])], ['text80', textFlowOptions([], 80)]] as const) {
+  test(`epoch-start session (${name}): lays out fast, one idle gap, labels on the track and outside the fold`, () => {
+    const { out: f, ms } = timed(() => layoutFlow(epochMap(), NOW_REAL, o))
+    expect(ms).toBeLessThan(250)
+    expect(f.gaps.length).toBeGreaterThanOrEqual(1)
+    expect(f.times.length).toBeGreaterThan(0)
+    for (const t of f.times) expect(t.x >= f.trackX - EPS && t.x <= f.trackX + o.trackWidth + EPS).toBe(true)
+    for (const t of f.times) for (const g of f.gaps) expect(t.x > g.x + EPS && t.x < g.x + g.w - EPS).toBe(false)
+  })
+}
+
+test('epoch-start session: exactly one gap, labelled idle', () => {
+  const f = layoutFlow(epochMap(), NOW_REAL, pictureFlowOptions([]))
+  expect(f.gaps).toHaveLength(1)
+  expect(must(f.gaps[0], 'gap').label.endsWith('idle')).toBe(true)
+})
+
+test('epoch-start session rendered by flowText at 80 columns is fast and within width', () => {
+  const o = textFlowOptions([], 80)
+  const { out: lines, ms } = timed(() => flowText(layoutFlow(epochMap(), NOW_REAL, o), 80))
+  expect(ms).toBeLessThan(250)
+  expect(lines.length).toBeGreaterThan(0)
+  for (const l of lines) expect(l.text.length).toBeLessThanOrEqual(80)
+})
+
+// --- label values are whole multiples of one step ---
+
+function labelMs(label: string): number {
+  const m = /^(?:(\d+)h)?(?:(\d+)m)?$/.exec(label)
+  if (m === null || label === '') throw new Error(`unparseable label ${label}`)
+  return (Number(m[1] ?? 0) * 60 + Number(m[2] ?? 0)) * MIN
+}
+
+const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b))
+
+function expectAxisRules(f: FlowLayout, o: FlowOptions, ctx: string): void {
+  const minGap = Math.max(7, o.trackWidth / 10)
+  expect(f.times.length).toBeGreaterThan(0)
+  for (let i = 1; i < f.times.length; i++) {
+    expect([ctx, f.times[i]!.x - f.times[i - 1]!.x >= minGap - EPS]).toEqual([ctx, true])
+  }
+  for (const t of f.times) {
+    for (const g of f.gaps) expect([ctx, t.x > g.x + EPS && t.x < g.x + g.w - EPS]).toEqual([ctx, false])
+  }
+  const vals = f.times.map((t) => labelMs(t.label))
+  for (let i = 1; i < vals.length; i++) expect([ctx, vals[i]! > vals[i - 1]!]).toEqual([ctx, true])
+  if (vals.length >= 2) {
+    const diffs = vals.slice(1).map((v, i) => v - vals[i]!)
+    // A label skipped for spacing leaves a diff of several steps, so the step is the gcd of the diffs,
+    // not the smallest diff; it must be a real step (at least one minute) and every label a multiple of it.
+    const step = diffs.reduce(gcd)
+    expect([ctx, step >= MIN]).toEqual([ctx, true])
+    for (const v of vals) expect([ctx, v % step]).toEqual([ctx, 0])
+  }
+}
+
+function foldMap(idles: number[]): { map: SessionMap; now: number } {
+  const m = base()
+  const spans: { from: number; to?: number }[] = []
+  let cursor = T0
+  for (const idle of idles) {
+    spans.push({ from: cursor, to: cursor + 10 * MIN })
+    cursor = cursor + 10 * MIN + idle * MIN
+  }
+  spans.push({ from: cursor })
+  m.session.busySpans = spans
+  return { map: m, now: cursor + 15 * MIN }
+}
+
+test('label values: whole multiples of one step on hand-built maps with 0, 1 and 3 folds', () => {
+  const cases: number[][] = [[], [40], [5, 90, 300], [3, 3, 600]]
+  for (const idles of cases) {
+    for (const o of [pictureFlowOptions([]), textFlowOptions([], 80)]) {
+      const { map, now } = foldMap(idles)
+      const f = layoutFlow(map, now, o)
+      expect(f.gaps.length).toBe(idles.filter((i) => i * MIN > o.foldIdleMs).length)
+      expectAxisRules(f, o, `idles ${idles.join(',')} width ${o.trackWidth}`)
+      if (f.times[0]?.x === f.trackX) expect(f.times[0].label).toBe('0m')
+    }
+  }
+})
+
+test('label values: whole multiples of one step on seeded generative maps', () => {
+  for (let seed = 101; seed < 141; seed++) {
+    const { map, now } = randomMap(seed)
+    const o = pictureFlowOptions([])
+    const f = layoutFlow(map, now, o)
+    expect(f.times[0]).toEqual({ x: f.trackX, label: '0m' })
+    expectAxisRules(f, o, `seed ${seed}`)
   }
 })

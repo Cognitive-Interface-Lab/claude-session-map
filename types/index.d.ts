@@ -136,6 +136,8 @@ export type FlowOptions = {
   foldIdleMs: number
   /** the track never stands for less time than this (ms), so a young session does not stretch */
   minSpanMs: number
+  /** the most agent lanes shown; older finished root subtrees fold into one summary lane. Number.POSITIVE_INFINITY shows all */
+  laneBudget: number
 }
 /** One lane: the session or one agent. */
 export type FlowLane = {

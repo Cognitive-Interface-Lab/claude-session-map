@@ -43,11 +43,13 @@ tsc -p ~/.claude/mods/session-map     # extends .claude-plugin/types/tsconfig.js
 See the look without a live session (the desktop picture included) with `scripts/preview.ts`: it renders a sample session, or a saved state file, through the same code. It writes `flow.svg`, `tree.svg` and `map.drawio` and prints the terminal timeline at 100 and 60 columns:
 
 ```bash
-tsx ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview                                   # sample session
-tsx ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview ~/.claude/session-map/state/<id>.json   # a live session's state
+T=npx tsx    # any tsx works; it is not on PATH here (npx tsx fetches it)
+$T ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview                 # sample session (25 min, 10 agents)
+$T ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview --long          # long sample (4 h, ~40 agents)
+$T ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview ~/.claude/session-map/state/<id>.json   # a live session's state
 ```
 
-Open the SVGs in a browser, the `.drawio` in draw.io. `tsx` comes with any Node project (`npx tsx` works too).
+Open the SVGs in a browser, the `.drawio` in draw.io. State files from older versions render too.
 
 ## What it shows
 
@@ -57,7 +59,8 @@ Two views of the same state. The **timeline** (the default) has one lane per act
 - an agent's lane: a bar from its start to its end (or to now, pulsing, while it runs), ticks for its last tool calls, its mark at the end (✓ done, ✗ failed, ■ stopped) and the first line of its report after it;
 - dashed links where an agent was started and green links (red when it failed) where it reported back;
 - the time axis counts from the session's start (`5m`, `1h20m`); idle stretches over 2 minutes fold into a narrow `40m idle` break, so a long session stays readable;
-- a dashed orange line at now.
+- a dashed orange line at now;
+- past 16 agent lanes, the oldest finished groups (an agent the session started, with everything under it) fold into one `24 earlier agents ✓ 23 ✗ 1` lane, their bars kept as a strip; a group with anything still running never folds. The tree view and the draw.io file keep every agent.
 
 The terminal draws the same timeline in text. The **tree** shows:
 
@@ -79,6 +82,7 @@ The terminal draws the same timeline in text. The **tree** shows:
 - **Who owns which cell.** Cells whose id starts with `cc-` are the mod's and are rewritten on each save. Every other cell is yours and is kept as it is. `cc-user-goal` and `cc-user-note` are yours too: the mod reads them back. Moving a generated box in draw.io lasts only until the next save.
 - **Uncompressed XML.** The file is written with `compressed="false"`, which draw.io honours on save. A compressed page is still read, through a small built-in inflate, since the runtime has no `DecompressionStream`.
 - **The timeline is laid out once, in abstract units** (`hooks/flow.ts`): pixels for the picture and the file, character cells for the terminal, so the three outputs cannot disagree. Times are shown as time since the session started, since the mod's sandbox may not know the local time zone.
+- **Stored state is read defensively.** A map saved by an earlier build may lack the history fields; every read fills them in (`normalizeMap`), so a session that reloads onto new code keeps working instead of failing each turn.
 - **History is capped.** The map keeps the last 50 prompts, 200 turns, 40 of the session's tool calls and 20 per agent; older ticks drop off the timeline, the bars stay.
 - **Writes are batched** every 2 s and skipped when nothing changed. The file is polled every 5 s for your edits.
 - **Your save always wins.** Each write names the file version the mod last read (`$.fs.write` `ifVersion`); if draw.io saved in between, the write is dropped, your save is read on the next tick and the map is written again around it.

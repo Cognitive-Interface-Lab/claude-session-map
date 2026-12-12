@@ -1,8 +1,9 @@
 // Renders a sample session (or a saved state file) the way the mod draws it, to check the look without a live session.
-// Run: tsx scripts/preview.ts [outDir] [stateFile]   (tsx from any install, e.g. npx tsx)
+// Run: tsx scripts/preview.ts [outDir] [stateFile] [--long]   (tsx from any install, e.g. npx tsx)
 // Writes <outDir>/flow.svg, tree.svg, map.drawio and prints the terminal timeline at 100 and 60 columns.
 // outDir defaults to the current directory (created if missing). stateFile, when given, is a JSON file {v: 1, map, mapFile}
 // as the mod writes in ~/.claude/session-map/state/; its map is rendered instead of the sample.
+// --long (anywhere in argv) renders a 4-hour sample with about 40 agents in 8 waves instead of the 25-minute one; it is ignored when a stateFile is given.
 // Dev script only: uses node:fs and node:path, is not mod code, and is outside the mod's tsconfig.
 
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -66,52 +67,106 @@ function loadState(path: string): SessionMap {
     throw new Error(`${path}: not a session-map state file (expected {v: 1, map, mapFile})`)
   }
   // The state file is the mod's own output; its shape is trusted here, not re-validated.
-  return raw['map'] as SessionMap
+  // Older versions wrote no prompts, busySpans or ticks; missing ones are filled with [] on new objects.
+  const map = raw['map'] as SessionMap
+  return {
+    ...map,
+    session: {
+      ...map.session,
+      prompts: map.session.prompts ?? [],
+      busySpans: map.session.busySpans ?? [],
+      ticks: map.session.ticks ?? [],
+    },
+    agents: map.agents.map((agent) => ({ ...agent, ticks: agent.ticks ?? [] })),
+  }
+}
+
+// Session ticks: one every TICK_EVERY inside each busy span; an open span runs to now.
+function sessionTicksFor(busySpans: readonly BusySpan[], now: number): FlowTick[] {
+  const out: FlowTick[] = []
+  for (const span of busySpans) {
+    const end = span.to ?? now
+    let k = 0
+    for (let t = span.from + TICK_EVERY; t < end; t += TICK_EVERY) {
+      out.push({ at: t, text: pick(SESSION_TEXTS, k) })
+      k += 1
+    }
+  }
+  return out
+}
+
+// One agent from its spec; a spec without an end runs until nowMinutes.
+function agentFrom(spec: AgentSpec, at: (minutes: number) => number, nowMinutes: number): MapAgent {
+  const start = at(spec.start)
+  const stop = at(spec.end ?? nowMinutes)
+  const ticks = spread(start, stop, spec.texts)
+  const last = ticks[ticks.length - 1]
+  return {
+    id: spec.id,
+    ...(spec.parent === undefined ? {} : { parentId: spec.parent }),
+    type: spec.type,
+    description: spec.description,
+    status: spec.status,
+    startedAt: start,
+    ...(spec.end === undefined ? {} : { endedAt: at(spec.end) }),
+    ...(last === undefined ? {} : { lastTool: last.text }),
+    toolCount: ticks.length,
+    ...(spec.report === undefined ? {} : { report: spec.report }),
+    ticks,
+  }
+}
+
+type Scene = {
+  id: string
+  name: string
+  goal: string
+  now: number
+  t0: number
+  /** the minute the session is at now, relative to t0 */
+  nowMinutes: number
+  busySpans: BusySpan[]
+  prompts: FlowTick[]
+  specs: readonly AgentSpec[]
+  tasks: MapTask[]
+}
+
+function assemble(scene: Scene): SessionMap {
+  const at = (minutes: number): number => scene.t0 + minutes * MIN
+  const base = emptyMap()
+  const sessionTicks = sessionTicksFor(scene.busySpans, scene.now)
+  const agents = scene.specs.map((spec) => agentFrom(spec, at, scene.nowMinutes))
+  const lastSession = sessionTicks[sessionTicks.length - 1]
+  const session: SessionMap['session'] = {
+    id: scene.id,
+    name: scene.name,
+    cwd: '/home/dev/projects/billing',
+    startedAt: scene.t0,
+    goal: scene.goal,
+    goalSource: 'prompt',
+    note: '',
+    busy: true,
+    ...(lastSession === undefined ? {} : { lastTool: lastSession.text }),
+    toolCount: sessionTicks.length,
+    prompts: scene.prompts,
+    busySpans: scene.busySpans,
+    ticks: sessionTicks,
+  }
+
+  return { ...base, session, tasks: scene.tasks, agents, updatedAt: scene.now }
 }
 
 // The sample: one session, 25 minutes old and busy now, with a five-minute idle stretch from 15 to 21 min.
 function sampleMap(now: number): SessionMap {
   const t0 = now - 25 * MIN
   const at = (minutes: number): number => t0 + minutes * MIN
-  const base = emptyMap()
 
   const busySpans: BusySpan[] = [{ from: at(0), to: at(4) }, { from: at(9), to: at(15) }, { from: at(21) }]
-
-  const sessionTicks: FlowTick[] = []
-  for (const span of busySpans) {
-    const end = span.to ?? now
-    let k = 0
-    for (let t = span.from + TICK_EVERY; t < end; t += TICK_EVERY) {
-      sessionTicks.push({ at: t, text: pick(SESSION_TEXTS, k) })
-      k += 1
-    }
-  }
 
   const prompts: FlowTick[] = [
     { at: at(0), text: 'Split the invoice service into read and write paths' },
     { at: at(9), text: 'Start with the read model; the write side waits' },
     { at: at(21), text: 'Wire the write side and get the tests green' },
   ]
-
-  const agentFrom = (spec: AgentSpec): MapAgent => {
-    const start = at(spec.start)
-    const stop = at(spec.end ?? 25)
-    const ticks = spread(start, stop, spec.texts)
-    const last = ticks[ticks.length - 1]
-    return {
-      id: spec.id,
-      ...(spec.parent === undefined ? {} : { parentId: spec.parent }),
-      type: spec.type,
-      description: spec.description,
-      status: spec.status,
-      startedAt: start,
-      ...(spec.end === undefined ? {} : { endedAt: at(spec.end) }),
-      ...(last === undefined ? {} : { lastTool: last.text }),
-      toolCount: ticks.length,
-      ...(spec.report === undefined ? {} : { report: spec.report }),
-      ticks,
-    }
-  }
 
   const specs: AgentSpec[] = [
     // wave 1 at 1 min
@@ -127,7 +182,6 @@ function sampleMap(now: number): SessionMap {
     { id: 'a-tb', type: 'test-author', description: 'Tests: write path', status: 'running', start: 22, texts: ['Read: write-model.ts', 'Edit: write.test.ts', 'Bash: npm test -- invoice/write', 'Read: write.test.ts'] },
     { id: 'a-cw', type: 'code-worker', description: 'W4 api routes', status: 'stopped', start: 22, end: 23, texts: ['Read: route.ts', 'Edit: route.ts', 'Bash: npm run verify'] },
   ]
-  const agents = specs.map(agentFrom)
 
   const tasks: MapTask[] = [
     { id: 't1', subject: 'Map the invoice read paths', status: 'completed' },
@@ -135,32 +189,145 @@ function sampleMap(now: number): SessionMap {
     { id: 't3', subject: 'Wire the API routes', status: 'pending' },
   ]
 
-  const lastSession = sessionTicks[sessionTicks.length - 1]
-  const session: SessionMap['session'] = {
+  return assemble({
     id: 'sample-session',
     name: 'Refactor billing',
-    cwd: '/home/dev/projects/billing',
-    startedAt: t0,
     goal: 'Split the invoice service into read and write paths',
-    goalSource: 'prompt',
-    note: '',
-    busy: true,
-    ...(lastSession === undefined ? {} : { lastTool: lastSession.text }),
-    toolCount: sessionTicks.length,
-    prompts,
+    now,
+    t0,
+    nowMinutes: 25,
     busySpans,
-    ticks: sessionTicks,
+    prompts,
+    specs,
+    tasks,
+  })
+}
+
+// The long sample: four hours, eight waves of agents, one 20-minute idle stretch in the middle.
+const LONG_MINUTES = 240
+const LONG_BUSY: readonly (readonly [number, number])[] = [[0, 120], [140, 240]]
+const LONG_WAVE_AT: readonly number[] = [2, 28, 52, 76, 100, 145, 170, 200]
+const LONG_WAVE_SIZE: readonly number[] = [4, 5, 4, 6, 4, 5, 4, 4]
+const LONG_TYPES: readonly string[] = ['code-worker', 'test-author', 'probe-worker', 'Explore']
+const LONG_TOPICS: readonly string[] = [
+  'schema',
+  'repository read path',
+  'service guard',
+  'api routes',
+  'unit tests',
+  'integration tests',
+  'docs',
+  'lint sweep',
+  'types',
+  'backfill check',
+]
+const LONG_PROMPT_TEXTS: readonly string[] = [
+  'Plan the read and write split in three waves',
+  'Start with the schema; keep the old columns until the backfill is done',
+  'Repository first, then the service guard',
+  'Tests for both paths before the routes move',
+  'Check the backfill numbers against the staging copy',
+  'Wire the API routes and get the suite green',
+]
+const LONG_TASKS: MapTask[] = [
+  { id: 'l1', subject: 'Read paths mapped', status: 'completed' },
+  { id: 'l2', subject: 'Write side split', status: 'in_progress' },
+  { id: 'l3', subject: 'API routes rewired', status: 'pending' },
+]
+
+// Busy in 20-minute chunks with a 1-minute gap between chunks (under 90 s, so nothing folds); the last chunk is open.
+function longBusySpans(at: (minutes: number) => number): BusySpan[] {
+  const chunks: { from: number; until: number }[] = []
+  for (const [from, until] of LONG_BUSY) {
+    for (let m = from; m < until; m += 21) {
+      chunks.push({ from: m, until: Math.min(m + 20, until) })
+    }
+  }
+  return chunks.map((chunk, i) => (i === chunks.length - 1 ? { from: at(chunk.from) } : { from: at(chunk.from), to: at(chunk.until) }))
+}
+
+// Waves of agents; wave 8 is running now. Two failures, two parents with nested probes, the rest completed.
+function longSpecs(): AgentSpec[] {
+  const specs: AgentSpec[] = []
+  LONG_WAVE_AT.forEach((waveAt, w) => {
+    const size = LONG_WAVE_SIZE[w] ?? 0
+    const running = w === LONG_WAVE_AT.length - 1
+    for (let k = 0; k < size; k += 1) {
+      const id = `w${w + 1}-${k + 1}`
+      const start = waveAt + k * 2
+      const span = 4 + ((w + k * 3) % 8)
+      const topic = pick(LONG_TOPICS, w * 5 + k)
+      const failed = (w === 2 && k === 1) || (w === 5 && k === 2)
+      const status: MapAgent['status'] = running ? 'running' : failed ? 'failed' : 'completed'
+      const report = failed ? 'BLOCKED: owner of this file unclear' : running ? undefined : `Done: ${topic}`
+      specs.push({
+        id,
+        type: pick(LONG_TYPES, w + k),
+        description: `${topic} (wave ${w + 1})`,
+        status,
+        start,
+        ...(running ? {} : { end: start + span }),
+        ...(report === undefined ? {} : { report }),
+        texts: [0, 1, 2].map((j) => pick(SESSION_TEXTS, w + k + j)),
+      })
+      const kids = (w === 3 && k === 0) || (w === 6 && k === 3) ? 2 : 0
+      for (let j = 0; j < kids; j += 1) {
+        specs.push({
+          id: `${id}-${j + 1}`,
+          parent: id,
+          type: 'probe-worker',
+          description: `probe: ${topic} ${j + 1}`,
+          status: 'completed',
+          start: start + 1,
+          end: start + 3,
+          report: 'Checked',
+          texts: [pick(SESSION_TEXTS, j), pick(SESSION_TEXTS, j + 1)],
+        })
+      }
+    }
+  })
+  return specs
+}
+
+function longMap(now: number): SessionMap {
+  const t0 = now - LONG_MINUTES * MIN
+  const at = (minutes: number): number => t0 + minutes * MIN
+
+  // A prompt every 15 minutes across the four hours.
+  const prompts: FlowTick[] = []
+  for (let m = 0, k = 0; m < LONG_MINUTES; m += 15, k += 1) {
+    prompts.push({ at: at(m), text: pick(LONG_PROMPT_TEXTS, k) })
   }
 
-  return { ...base, session, tasks, agents, updatedAt: now }
+  return assemble({
+    id: 'long-session',
+    name: 'Long billing refactor',
+    goal: 'Split the invoice service into read and write paths',
+    now,
+    t0,
+    nowMinutes: LONG_MINUTES,
+    busySpans: longBusySpans(at),
+    prompts,
+    specs: longSpecs(),
+    tasks: LONG_TASKS,
+  })
 }
 
 function main(): void {
-  const args = process.argv.slice(2)
+  const argv = process.argv.slice(2)
+  const long = argv.includes('--long')
+  const args = argv.filter((arg) => arg !== '--long')
   const outDir = resolve(args[0] ?? '.')
   const stateFile = args[1]
   const now = Date.now()
-  const map = stateFile === undefined ? sampleMap(now) : loadState(stateFile)
+  let map: SessionMap
+  if (stateFile !== undefined) {
+    map = loadState(stateFile)
+  } else if (long) {
+    map = longMap(now)
+  } else {
+    map = sampleMap(now)
+  }
   mkdirSync(outDir, { recursive: true })
 
   // The same calls the mod makes: picture flow, tree, drawio with the flow page.

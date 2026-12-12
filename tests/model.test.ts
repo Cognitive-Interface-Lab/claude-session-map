@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { emptyMap, goalFromPrompt, toolSummary, reduce } from '../hooks/model'
+import { emptyMap, goalFromPrompt, normalizeMap, toolSummary, reduce } from '../hooks/model'
 import type { SessionMap, MapAction } from '../types'
 
 // Narrows a possibly-undefined value (indexed or optional lookup) for the strict typecheck.
@@ -146,6 +146,18 @@ test('prompt with no goal text changes nothing', async () => {
   const s = reduce(emptyMap(), { type: 'prompt', text: ' \n ', at: 1 }).session
   expect(s.goal).toBe('')
   expect(s.goalSource).toBe('none')
+})
+test('a blank-text prompt is recorded as { at, text: "" } while goal and goalSource stay unchanged', async () => {
+  const before = deepFreeze(run(emptyMap(), { type: 'goal', text: 'mine' }, { type: 'prompt', text: 'first', at: 1 }))
+  const out = reduce(before, { type: 'prompt', text: '  \n ', at: 5 })
+  expect(sess(out).prompts).toEqual([{ at: 1, text: 'first' }, { at: 5, text: '' }])
+  expect(sess(out).goal).toBe('mine')
+  expect(sess(out).goalSource).toBe('user')
+  expect(sess(before).prompts).toEqual([{ at: 1, text: 'first' }])
+  const fresh = reduce(deepFreeze(emptyMap()), { type: 'prompt', text: '  \n ', at: 7 })
+  expect(sess(fresh).prompts).toEqual([{ at: 7, text: '' }])
+  expect(sess(fresh).goal).toBe('')
+  expect(sess(fresh).goalSource).toBe('none')
 })
 test('a second prompt does not overwrite a prompt-derived goal', async () => {
   const m = run(emptyMap(), { type: 'prompt', text: 'first', at: 1 }, { type: 'prompt', text: 'second', at: 1 })
@@ -552,4 +564,101 @@ test('the session action keeps prompts, busySpans and ticks', async () => {
   expect(sess(after).prompts).toEqual([{ at: 1, text: 'p' }])
   expect(sess(after).busySpans).toEqual([{ from: 2 }])
   expect(sess(after).ticks).toEqual([{ at: 3, text: 's3' }])
+})
+
+// ---------------------------------------------------------------- normalizeMap
+
+// A map as an earlier build stored it: the named session fields and agent fields are absent
+// (or, for `bad`, hold a value that is not an array). The cast is the point: the type says they are there.
+type Gap = 'prompts' | 'busySpans' | 'ticks'
+function stored(opts: { drop?: Gap[]; bad?: Partial<Record<Gap, unknown>>; agents?: unknown; agentTicks?: unknown } = {}): SessionMap {
+  const base = emptyMap()
+  const session: Record<string, unknown> = { ...base.session }
+  for (const g of opts.drop ?? []) delete session[g]
+  for (const [g, v] of Object.entries(opts.bad ?? {})) session[g] = v
+  const agent: Record<string, unknown> = { ...run(base, start('a1')).agents[0] }
+  if ('agentTicks' in opts) {
+    if (opts.agentTicks === undefined) delete agent.ticks
+    else agent.ticks = opts.agentTicks
+  }
+  const agents = 'agents' in opts ? opts.agents : [agent]
+  return { ...base, session, agents } as unknown as SessionMap
+}
+
+const ALL_GAPS: Gap[] = ['prompts', 'busySpans', 'ticks']
+
+for (const field of ALL_GAPS) {
+  test(`normalizeMap fills a missing session.${field} with []`, async () => {
+    const out = normalizeMap(stored({ drop: [field] }))
+    expect(out.session[field]).toEqual([])
+    expect(Array.isArray(out.session[field])).toBe(true)
+  })
+}
+
+test('normalizeMap fills every missing session array at once and the missing agents list', async () => {
+  const out = normalizeMap(stored({ drop: ALL_GAPS, agents: undefined }))
+  expect(out.session.prompts).toEqual([])
+  expect(out.session.busySpans).toEqual([])
+  expect(out.session.ticks).toEqual([])
+  expect(out.agents).toEqual([])
+})
+
+test('normalizeMap fills a missing ticks on every agent and keeps the rest of the agent', async () => {
+  const withTicks = { ...run(emptyMap(), start('a2')).agents[0], ticks: [{ at: 5, text: 'x' }] }
+  const old = stored({ agentTicks: undefined })
+  const first = must(old.agents[0], 'the stored agent')
+  const out = normalizeMap({ ...old, agents: [first, withTicks] } as unknown as SessionMap)
+  expect(must(out.agents[0], 'agent 0').ticks).toEqual([])
+  expect(must(out.agents[0], 'agent 0').id).toBe('a1')
+  expect(must(out.agents[1], 'agent 1').ticks).toEqual([{ at: 5, text: 'x' }])
+})
+
+test('normalizeMap replaces a non-array value with []', async () => {
+  const out = normalizeMap(stored({ bad: { prompts: 'oops', busySpans: 7, ticks: { a: 1 } }, agentTicks: 'nope', agents: undefined }))
+  expect(out.session.prompts).toEqual([])
+  expect(out.session.busySpans).toEqual([])
+  expect(out.session.ticks).toEqual([])
+  const again = normalizeMap(stored({ agentTicks: 'nope' }))
+  expect(must(again.agents[0], 'agent').ticks).toEqual([])
+})
+
+test('normalizeMap returns the very same object when nothing was missing', async () => {
+  const m = run(emptyMap(), start('a1'))
+  expect(normalizeMap(m)).toBe(m)
+  const e = emptyMap()
+  expect(normalizeMap(e)).toBe(e)
+})
+
+test('normalizeMap leaves every other field untouched', async () => {
+  const base = run(emptyMap(), start('a1'), { type: 'agent.start', id: 'a2', agentType: 'U', description: 'e', at: 2 })
+  const m = { ...base, updatedAt: 99, tasks: [{ id: 't', subject: 's', status: 'pending' as const }], session: { ...base.session, id: 'S', name: 'N', cwd: '/c', goal: 'g', busy: true, toolCount: 4 } }
+  const old = stored({ drop: ALL_GAPS })
+  const out = normalizeMap({ ...old, ...m, session: { ...m.session, prompts: undefined, busySpans: undefined, ticks: undefined } } as unknown as SessionMap)
+  expect(out.updatedAt).toBe(99)
+  expect(out.tasks).toEqual(m.tasks)
+  expect(out.session).toMatchObject({ id: 'S', name: 'N', cwd: '/c', goal: 'g', busy: true, toolCount: 4 })
+  expect(out.agents.map(a => a.id)).toEqual(['a1', 'a2'])
+})
+
+test('normalizeMap does not mutate a deep-frozen input', async () => {
+  const frozen = deepFreeze(stored({ drop: ALL_GAPS, agentTicks: undefined }))
+  const snapshot = JSON.stringify(frozen)
+  const out = normalizeMap(frozen)
+  expect(JSON.stringify(frozen)).toBe(snapshot)
+  expect(out).not.toBe(frozen)
+  expect(out.session.prompts).toEqual([])
+  expect(must(out.agents[0], 'agent').ticks).toEqual([])
+})
+
+test('reduce on a normalized stored map records a prompt, a tool tick and a closed busy span', async () => {
+  const old = normalizeMap(stored({ drop: ALL_GAPS, agentTicks: undefined }))
+  const out = run(old,
+    { type: 'prompt', text: 'hello', at: 5 },
+    { type: 'busy', busy: true, at: 10 },
+    { type: 'tool', summary: 'Bash: ls', at: 11 },
+    { type: 'busy', busy: false, at: 12 },
+  )
+  expect(out.session.prompts).toEqual([{ at: 5, text: 'hello' }])
+  expect(out.session.busySpans).toEqual([{ from: 10, to: 12 }])
+  expect(out.session.ticks).toEqual([{ at: 11, text: 'Bash: ls' }])
 })

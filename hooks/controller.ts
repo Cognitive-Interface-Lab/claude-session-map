@@ -25,7 +25,7 @@ import {
 } from './io'
 import type { Paths } from './io'
 import { layoutMachine } from './machine'
-import { emptyMap, reduce } from './model'
+import { emptyMap, normalizeMap, reduce } from './model'
 
 // Change a shape tag when the stored value's fields change: it declines what an earlier version stored.
 const mapAtom = atom({ plugin: 'session-map', key: 'map' } as const, emptyMap(), { shape: 'map-2' })
@@ -46,9 +46,14 @@ let polling = false
 let active = false
 let timers: Timer[] = []
 
+// The stored map, read through normalizeMap: an earlier build may have stored a map without fields this build reads.
+async function readMap($: EngineInterface): Promise<SessionMap> {
+  return normalizeMap(await read($, mapAtom))
+}
+
 // The pane reads and changes the atoms only through these.
 export async function getMap($: EngineInterface): Promise<SessionMap> {
-  return read($, mapAtom)
+  return readMap($)
 }
 
 // The stored time, or the clock's time while nothing has been stored yet.
@@ -103,7 +108,7 @@ export function startTimers($: EngineInterface): void {
 
 export async function dispatch($: EngineInterface, action: MapAction): Promise<void> {
   const now = await $.clock.now()
-  await update($, mapAtom, m => ({ ...reduce(m, action), updatedAt: now }))
+  await update($, mapAtom, m => ({ ...reduce(normalizeMap(m), action), updatedAt: now }))
   await update($, nowAtom, () => now)
   dirty = true
 }
@@ -136,7 +141,7 @@ async function absorbEdits($: EngineInterface, fileText: string): Promise<void> 
   if (cells.goal !== undefined) {
     const g = cells.goal.trim()
     const goal = g === GOAL_PLACEHOLDER ? '' : g
-    const current: SessionMap = await read($, mapAtom)
+    const current: SessionMap = await readMap($)
     if (goal !== current.session.goal) {
       await dispatch($, { type: 'goal', text: goal })
       await tellSession(
@@ -149,7 +154,7 @@ async function absorbEdits($: EngineInterface, fileText: string): Promise<void> 
   if (cells.note !== undefined) {
     const t = cells.note.trim()
     const note = t === NOTE_PLACEHOLDER ? '' : t
-    const current: SessionMap = await read($, mapAtom)
+    const current: SessionMap = await readMap($)
     if (note !== current.session.note) {
       await dispatch($, { type: 'note', text: note })
       if (note) await tellSession($, `The session map's note now reads: ${note}`)
@@ -170,9 +175,9 @@ async function flush($: EngineInterface): Promise<void> {
     if (existing !== null && v0 !== lastSeenVersion) {
       await absorbEdits($, existing)
     }
-    const map: SessionMap = await read($, mapAtom)
+    const map: SessionMap = await readMap($)
     if (map.session.id === '') return
-    const flow = layoutFlow(map, await $.clock.now(), pictureFlowOptions([]))
+    const flow = layoutFlow(map, await $.clock.now(), { ...pictureFlowOptions([]), laneBudget: Number.POSITIVE_INFINITY })
     const pages = [
       { id: FLOW_DIAGRAM_ID, name: 'Flow', cells: flowCells(flow), width: flow.width + 200, height: flow.height + 8 },
     ]
@@ -212,7 +217,7 @@ async function poll($: EngineInterface): Promise<void> {
       lastSeenVersion = v
     }
 
-    const map: SessionMap = await read($, mapAtom)
+    const map: SessionMap = await readMap($)
     const record = (await sessionRecords($, p)).find(r => r.sessionId === map.session.id)
     if (record && record.name !== '' && record.name !== map.session.name) {
       await dispatch($, { type: 'rename', name: record.name })
@@ -263,7 +268,7 @@ export async function start($: EngineInterface, cwd: string, isInteractive: bool
     at: now,
     repoUrl: await repoUrl($),
   })
-  const map: SessionMap = await read($, mapAtom)
+  const map: SessionMap = await readMap($)
   mapFile = await findMapFile($, p, map)
   lastSeenVersion = await fileVersion($, mapFile)
   const existing = await readText($, mapFile)
@@ -294,7 +299,7 @@ async function restoreCells($: EngineInterface, fileText: string): Promise<void>
 export async function endSession($: EngineInterface, clearing: boolean): Promise<void> {
   dirty = true
   await flush($)
-  const map: SessionMap = await read($, mapAtom)
+  const map: SessionMap = await readMap($)
   if (clearing) {
     if (paths && active) await removeState($, paths, map.session.id)
     await update($, mapAtom, () => emptyMap())
@@ -347,7 +352,7 @@ export async function mapCommand($: EngineInterface, arg: string): Promise<strin
 async function goalCommand($: EngineInterface, args: string): Promise<string> {
   const text = args.trim()
   if (text === '') {
-    const map: SessionMap = await read($, mapAtom)
+    const map: SessionMap = await readMap($)
     return `Goal: ${map.session.goal || '(none)'}`
   }
   await setGoal($, text)
@@ -358,7 +363,7 @@ async function goalCommand($: EngineInterface, args: string): Promise<string> {
 async function noteCommand($: EngineInterface, args: string): Promise<string> {
   const text = args.trim()
   if (text === '') {
-    const map: SessionMap = await read($, mapAtom)
+    const map: SessionMap = await readMap($)
     return `Note: ${map.session.note || '(none)'}`
   }
   await setNote($, text)
