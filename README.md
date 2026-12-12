@@ -32,21 +32,42 @@ Load it in every session (CLI and desktop) through `~/.claude/settings.json`:
 A session started before that line was added needs a restart to pick it up. Remove the line to turn the mod off.
 Only real sessions write maps: the terminal app, background sessions and the desktop app. One-off `claude -p` runs and SDK scripts load the mod but write nothing.
 
-Check it:
+## Develop and release
+
+Two folders, one history:
+
+| Folder | What it is |
+|---|---|
+| `~/Documents/session-map` | the repo: edit, test and commit here (branch `master`) |
+| `~/.claude/mods/session-map` | the live folder Claude Code loads: a clone whose remote `dev` is the repo above; never edited by hand |
+
+Why: open sessions reload the live folder whenever a file in it changes. Edited in place, they load half-finished code (a session crashed that way on 2026-12-12). The live folder only moves to finished, checked commits, and only through the release script:
 
 ```bash
-claude plugin validate ~/.claude/mods/session-map
-claude plugin test ~/.claude/mods/session-map
-tsc -p ~/.claude/mods/session-map     # extends .claude-plugin/types/tsconfig.json, which the engine writes when it loads the mod
+~/Documents/session-map/scripts/release.sh           # dry run: typecheck, validate, tests, then the commits live would take
+~/Documents/session-map/scripts/release.sh --apply   # the same, then fast-forward the live folder
 ```
+
+It refuses when the repo has uncommitted work, when the live folder was edited or has commits the repo lacks, or when a check fails. Open sessions pick up a release when they next reload the mod; restart one to be sure.
+
+Checks on their own, in the repo:
+
+```bash
+cd ~/Documents/session-map
+claude plugin validate .
+claude plugin test .
+tsc -p .     # extends .claude-plugin/types/tsconfig.json: the engine writes it only in the folder it loads, so release.sh copies it from the live folder
+```
+
+Before releasing, try a change with the tests and `scripts/preview.ts`. A real session always loads the live folder (the settings line applies to every session), so a `--plugin-dir` copy of the repo would load beside it under the same name: untested.
 
 See the look without a live session (the desktop picture included) with `scripts/preview.ts`: it renders a sample session, or a saved state file, through the same code. It writes `flow.svg`, `tree.svg` and `map.drawio` and prints the terminal timeline at 100 and 60 columns:
 
 ```bash
 T=npx tsx    # any tsx works; it is not on PATH here (npx tsx fetches it)
-$T ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview                 # sample session (25 min, 10 agents)
-$T ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview --long          # long sample (4 h, ~40 agents)
-$T ~/.claude/mods/session-map/scripts/preview.ts /tmp/map-preview ~/.claude/session-map/state/<id>.json   # a live session's state
+$T ~/Documents/session-map/scripts/preview.ts /tmp/map-preview                 # sample session (25 min, 10 agents)
+$T ~/Documents/session-map/scripts/preview.ts /tmp/map-preview --long          # long sample (4 h, ~40 agents)
+$T ~/Documents/session-map/scripts/preview.ts /tmp/map-preview ~/.claude/session-map/state/<id>.json   # a live session's state
 ```
 
 Open the SVGs in a browser, the `.drawio` in draw.io. State files from older versions render too.
@@ -120,4 +141,5 @@ The terminal draws the same timeline in text. The **tree** shows:
 | `hooks/pane.tsx` | the pane |
 | `hooks/register.tsx` | event wiring only: each hook calls the controller |
 | `tests/` | `claude plugin test` suites |
+| `scripts/release.sh` | moves the live folder to this repo's master after the checks pass |
 | `scripts/preview.ts` | renders a sample or saved session to SVG, `.drawio` and text, to check the look (dev only, not loaded by the engine) |
