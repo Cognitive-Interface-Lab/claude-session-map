@@ -1,5 +1,5 @@
 // Renders a sample session (or a saved state file) the way the mod draws it, to check the look without a live session.
-// Run: tsx scripts/preview.ts [outDir] [stateFile] [--long]   (tsx from any install, e.g. npx tsx)
+// Run: tsx scripts/preview.ts [outDir] [stateFile] [--long]   (tsx from any install or `npx tsx`)
 // Writes <outDir>/flow.svg, tree.svg, map.drawio and prints the terminal timeline at 100 and 60 columns.
 // outDir defaults to the current directory (created if missing). stateFile, when given, is a JSON file {v: 1, map, mapFile}
 // as the mod writes in ~/.claude/session-map/state/; its map is rendered instead of the sample.

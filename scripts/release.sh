@@ -3,7 +3,8 @@
 # Run:  scripts/release.sh           dry run: runs the checks, shows the commits the live folder would take
 #       scripts/release.sh --apply   the same, then fast-forwards the live folder to this repo's master
 # Env:  SESSION_MAP_LIVE  live folder (default ~/.claude/mods/session-map)
-#       TSC               TypeScript compiler (default: tsc on PATH, else tsc)
+#       TSC               TypeScript compiler (default: tsc on PATH, else $DEV/node_modules/.bin/tsc)
+#       .release.env      optional, in this repo, git-ignored, machine-specific: sourced first; may set TSC and SESSION_MAP_LIVE
 # Why:  open sessions reload the live folder whenever it changes, so it only moves to finished, checked commits.
 
 set -euo pipefail
@@ -27,6 +28,10 @@ done
 
 # 1. DEV: the repo this script lives in.
 DEV="$(cd "$(dirname "$0")/.." && pwd -P)"
+# Machine-specific settings (TSC, SESSION_MAP_LIVE); never committed.
+if [ -f "$DEV/.release.env" ]; then
+  source "$DEV/.release.env"
+fi
 git -C "$DEV" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
   || die "$DEV is not a git work tree; run the script from the session-map repo"
 dev_branch="$(git -C "$DEV" symbolic-ref --short -q HEAD || true)"
@@ -65,8 +70,10 @@ fi
 if [ -z "${TSC:-}" ]; then
   if command -v tsc >/dev/null 2>&1; then
     TSC=tsc
+  elif [ -e "$DEV/node_modules/.bin/tsc" ]; then
+    TSC="$DEV/node_modules/.bin/tsc"
   else
-    TSC="tsc"
+    die 'no TypeScript compiler found: set TSC (e.g. in .release.env)'
   fi
 fi
 

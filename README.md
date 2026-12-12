@@ -64,7 +64,7 @@ Before releasing, try a change with the tests and `scripts/preview.ts`. A real s
 See the look without a live session (the desktop picture included) with `scripts/preview.ts`: it renders a sample session, or a saved state file, through the same code. It writes `flow.svg`, `tree.svg` and `map.drawio` and prints the terminal timeline at 100 and 60 columns:
 
 ```bash
-T=npx tsx    # any tsx works; it is not on PATH here (npx tsx fetches it)
+T=tsx    # any tsx works: on PATH, a project's node_modules/.bin/tsx, or npx tsx
 $T ~/Documents/session-map/scripts/preview.ts /tmp/map-preview                 # sample session (25 min, 10 agents)
 $T ~/Documents/session-map/scripts/preview.ts /tmp/map-preview --long          # long sample (4 h, ~40 agents)
 $T ~/Documents/session-map/scripts/preview.ts /tmp/map-preview ~/.claude/session-map/state/<id>.json   # a live session's state
